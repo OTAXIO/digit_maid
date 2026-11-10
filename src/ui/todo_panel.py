@@ -1,14 +1,13 @@
-from datetime import date
-import os
-import sys
+"""待办交互控制：列表、整页编辑和日历联动；样式统一在 ui.theme。"""
 
-from PyQt6.QtCore import QDate, QEvent, QPoint, QRect, QSize, Qt, QTime, QTimer, QPropertyAnimation
-from PyQt6.QtGui import QColor, QFont, QIcon, QTextCharFormat, QCursor, QTextOption
+from datetime import date
+from copy import deepcopy
+
+from PyQt6.QtCore import QDate, QEvent, QLocale, QPoint, QRect, QSize, Qt, QTime, QTimer, QPropertyAnimation
+from PyQt6.QtGui import QBrush, QColor, QTextCharFormat, QCursor, QTextOption
 from PyQt6.QtWidgets import (
-    QAbstractItemDelegate,
     QAbstractItemView,
     QApplication,
-    QCalendarWidget,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -16,84 +15,30 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QStackedWidget,
     QTextEdit,
-    QStyledItemDelegate,
-    QStyle,
-    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
 
-from src.core.paths import runtime_root
-from src.function.todo_store import load_todo_items_by_date, save_todo_items_by_date
+from src.domain.todo import normalize_ddl, normalize_task, task_sort_key, parse_editor_text
+from src.ui.theme import P
+from src.ui.theme.styles import TODO
+from src.ui.theme.widgets import character_badge, apply_shadow
+from src.ui.todo_delegate import TodoItemDelegate
+from src.ui.todo_calendar import TodoCalendar
+from src.function.todo_store import (
+    MAX_TODO_DATES,
+    MAX_TODO_TEXT_CHARS,
+    MAX_TODOS_PER_DATE,
+    MAX_TOTAL_TODOS,
+    load_todo_items_by_date,
+    save_todo_items_by_date,
+)
 
 
-def _default_ui_font_family():
-    if sys.platform == "darwin":
-        return "PingFang SC"
-    return "Microsoft YaHei"
-
-
-class _TodoItemEditDelegate(QStyledItemDelegate):
-    def createEditor(self, parent, option, index):
-        editor = QTextEdit(parent)
-        editor.setAcceptRichText(False)
-        editor.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
-        editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        editor.setTabChangesFocus(True)
-        editor.setFrameShape(QFrame.Shape.NoFrame)
-        editor.setAutoFillBackground(True)
-        editor.viewport().setAutoFillBackground(True)
-        editor.setStyleSheet(
-            "QTextEdit {"
-            "background-color: #ffffff;"
-            "color: #2f2220;"
-            "border: 2px solid #c41c1c;"
-            "border-radius: 6px;"
-            "padding: 2px 4px;"
-            "}"
-        )
-        return editor
-
-    def setEditorData(self, editor, index):
-        editor.setPlainText(str(index.data(Qt.ItemDataRole.EditRole) or ""))
-        cursor = editor.textCursor()
-        cursor.movePosition(cursor.MoveOperation.End)
-        editor.setTextCursor(cursor)
-
-    def setModelData(self, editor, model, index):
-        model.setData(index, editor.toPlainText(), Qt.ItemDataRole.EditRole)
-
-    def updateEditorGeometry(self, editor, option, index):
-        rect = option.rect.adjusted(2, 2, -2, -2)
-        min_height = 56
-        if rect.height() < min_height:
-            grow = min_height - rect.height()
-            rect = QRect(rect.left(), max(0, rect.top() - grow // 2), rect.width(), min_height)
-        editor.setGeometry(rect)
-
-    def paint(self, painter, option, index):
-        opt = QStyleOptionViewItem(option)
-        self.initStyleOption(opt, index)
-        if option.state & QStyle.StateFlag.State_Editing:
-            opt.text = ""
-            opt.state &= ~QStyle.StateFlag.State_Selected
-
-        widget = opt.widget
-        style = widget.style() if widget is not None else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, widget)
-
-    def eventFilter(self, obj, event):
-        if isinstance(obj, QTextEdit) and event.type() == QEvent.Type.KeyPress:
-            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    return super().eventFilter(obj, event)
-                self.commitData.emit(obj)
-                self.closeEditor.emit(obj, QAbstractItemDelegate.EndEditHint.NoHint)
-                return True
-
-        return super().eventFilter(obj, event)
+WEEKEND_TEXT_COLOR = P.weekend
+MAX_TODO_EDITOR_CHARS = MAX_TODO_TEXT_CHARS + 16
 
 
 class TodoPanel(QWidget):
@@ -102,7 +47,6 @@ class TodoPanel(QWidget):
         self.owner_widget = parent
         self.on_close_callback = on_close_callback
         self.items_by_date = {}
-        self._marked_dates = []
         self._month_expanded = True
         self._allow_close = False
         self._dragging = False
@@ -111,17 +55,20 @@ class TodoPanel(QWidget):
         self._drag_border_margin = 10
         self._fold_anim = None
         self._editing_index = None
+        self._editing_date_key = None
         self._last_editing_index = None
-        self._suppress_item_changed = False
-        self._today_page_size = 6
+        self._editor_populating = False
+        self._edit_save_timer = QTimer(self)
+        self._edit_save_timer.setSingleShot(True)
+        self._edit_save_timer.setInterval(600)
+        self._edit_save_timer.timeout.connect(self._save_current_editor)
+        self._today_page_size = 4
         self._today_page_index = 0
         self._today_visible_indexes = []
-        self._delete_slot_visible = False
 
-        self.expanded_width = 860
-        self.collapsed_width = 300
-        self.panel_height = 520
-        self.root_dir = str(runtime_root())
+        self.expanded_width = 940
+        self.collapsed_width = 440
+        self.panel_height = 620
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -129,6 +76,7 @@ class TodoPanel(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowTitle("维维美 · 待办手账")
         self.setMinimumSize(self.collapsed_width, self.panel_height)
         self.setMaximumSize(self.expanded_width, self.panel_height)
         self.resize(self.expanded_width, self.panel_height)
@@ -138,243 +86,57 @@ class TodoPanel(QWidget):
 
     def _build_ui(self):
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setContentsMargins(16, 16, 16, 16)
 
         card = QFrame(self)
         card.setObjectName("todo_card")
-        card_style = (
-            """
-            QFrame#todo_card {
-                background-color: #fffdfb;
-                border: 2px solid #c41c1c;
-                border-radius: 8px;
-            }
-            QFrame#todo_card * {
-                font-family: "__UI_FONT_FAMILY__";
-                font-weight: 700;
-            }
-            QLabel#title_label {
-                color: #2f2220;
-                font-size: 20px;
-                font-weight: 700;
-            }
-            QLabel#subtitle_label {
-                color: #7a5b55;
-                font-size: 13px;
-                font-weight: 600;
-            }
-            QLabel#section_title {
-                color: #3f2c28;
-                font-size: 15px;
-                font-weight: 700;
-            }
-            QLabel#month_caption {
-                color: #8a6259;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            QPushButton#close_btn {
-                min-width: 30px;
-                max-width: 30px;
-                min-height: 30px;
-                max-height: 30px;
-                border: none;
-                border-radius: 8px;
-                background-color: #c41c1c;
-                color: white;
-                font-size: 17px;
-                font-weight: 800;
-            }
-            QPushButton#close_btn:hover {
-                background-color: #e1372f;
-            }
-            QPushButton#close_btn:pressed {
-                background-color: #8f1515;
-            }
-            QPushButton#expand_btn {
-                border: 1px solid #d65b54;
-                border-radius: 6px;
-                background-color: #fff8f7;
-                color: #5f3d37;
-                padding: 4px 10px;
-                font-size: 12px;
-                font-weight: 700;
-            }
-            QPushButton#expand_btn:hover,
-            QPushButton#today_btn:hover {
-                background-color: #c41c1c;
-            }
-            QPushButton#todo_page_btn {
-                border: 2px solid #c41c1c;
-                border-radius: 8px;
-                background-color: #ffffff;
-                color: #5f3d37;
-                padding: 2px 8px;
-                font-size: 11px;
-                font-weight: 700;
-                min-height: 24px;
-            }
-            QPushButton#todo_page_btn:hover {
-                background-color: #c41c1c;
-                color: #ffffff;
-            }
-            QPushButton#expand_btn:pressed {
-                background-color: #8f1515;
-                color: #ffffff;
-            }
-            QPushButton#todo_page_btn:disabled {
-                border-color: #e4c0bb;
-                color: #bf9e98;
-                background-color: #fff8f7;
-            }
-            QLabel#todo_page_label {
-                color: #8a6259;
-                font-size: 12px;
-                font-weight: 700;
-                min-width: 52px;
-                max-width: 52px;
-                qproperty-alignment: AlignCenter;
-            }
-            QListWidget {
-                background-color: #fffaf9;
-                border: 1px solid #ead2cf;
-                border-radius: 8px;
-                padding: 6px;
-                font-size: 13px;
-                color: #2f2220;
-            }
-            QListWidget::item {
-                padding: 6px 8px;
-                border-radius: 6px;
-            }
-            QListWidget::item:selected {
-                background-color: #c41c1c;
-                color: #ffffff;
-            }
-            QLineEdit {
-                background-color: #ffffff;
-                border: 1px solid #ead2cf;
-                border-radius: 7px;
-                padding: 7px 9px;
-                color: #2f2220;
-                font-size: 13px;
-            }
-            QLineEdit:focus {
-                border: 2px solid #c41c1c;
-            }
-            QLineEdit#ddl_input {
-                min-width: 82px;
-                max-width: 82px;
-                padding: 7px 6px;
-                text-align: center;
-            }
-            QPushButton#icon_action_btn {
-                min-width: 34px;
-                max-width: 34px;
-                min-height: 34px;
-                max-height: 34px;
-                border: none;
-                border-radius: 6px;
-                background: transparent;
-            }
-            QPushButton#icon_action_btn:hover {
-                background-color: rgba(196, 28, 28, 30);
-            }
-            QPushButton#icon_action_btn:pressed {
-                background-color: rgba(196, 28, 28, 55);
-            }
-            QCalendarWidget {
-                background-color: #fffaf9;
-                border: 1px solid #ead2cf;
-                border-radius: 8px;
-            }
-            QCalendarWidget QWidget {
-                alternate-background-color: #ffffff;
-            }
-            QCalendarWidget QToolButton {
-                color: #523834;
-                font-size: 14px;
-                font-weight: 700;
-                border: none;
-                min-width: 24px;
-                min-height: 24px;
-                padding: 0px 10px;
-            }
-            QCalendarWidget QToolButton#qt_calendar_prevmonth,
-            QCalendarWidget QToolButton#qt_calendar_nextmonth {
-                min-width: 26px;
-                max-width: 26px;
-                padding: 0;
-            }
-            QCalendarWidget QToolButton#qt_calendar_monthbutton,
-            QCalendarWidget QToolButton#qt_calendar_yearbutton {
-                min-width: 88px;
-                padding: 0 18px 0 8px;
-                text-align: center;
-            }
-            QCalendarWidget QToolButton#qt_calendar_monthbutton::menu-indicator {
-                subcontrol-origin: padding;
-                subcontrol-position: right center;
-                right: 6px;
-                top: 0px;
-            }
-            QCalendarWidget QAbstractItemView:enabled {
-                color: #3a2b28;
-                background-color: #ffffff;
-                selection-background-color: #ffe36e;
-                selection-color: #5b4300;
-                outline: 0;
-            }
-            /* 新增：强化日历所有子部件背景为白色 */
-            QCalendarWidget QAbstractItemView {
-                background-color: #ffffff;
-                alternate-background-color: #ffffff;
-            }
-            QCalendarWidget QWidget#qt_calendar_navigationbar {
-                background-color: #ffffff;
-            }
-            QCalendarWidget QToolButton {
-                background-color: transparent;
-            }
-            """
-        )
-        card.setStyleSheet(card_style.replace("__UI_FONT_FAMILY__", _default_ui_font_family()))
+        card.setStyleSheet(TODO)
+        apply_shadow(card)
 
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(18, 16, 18, 16)
-        card_layout.setSpacing(14)
+        card_layout.setContentsMargins(24, 22, 24, 24)
+        card_layout.setSpacing(18)
 
         self.header_area = QWidget(card)
         header_layout = QHBoxLayout(self.header_area)
         header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.setSpacing(10)
+
+        close_btn = QPushButton("×", card)
+        close_btn.setObjectName("close_btn")
+        close_btn.setToolTip("关闭待办")
+        close_btn.clicked.connect(self._close_from_symbol)
+        header_layout.addWidget(character_badge(card, 46))
+
         title_column = QVBoxLayout()
         title_column.setSpacing(2)
 
-        title_label = QLabel("待办", card)
+        brand_label = QLabel("VIVI  /  DAILY COMPANION", card)
+        brand_label.setProperty("role", "eyebrow")
+        title_column.addWidget(brand_label)
+
+        title_label = QLabel("待办手账", card)
         title_label.setObjectName("title_label")
         title_column.addWidget(title_label)
 
         self.subtitle_label = QLabel("今日与本月计划", card)
         self.subtitle_label.setObjectName("subtitle_label")
+        self.subtitle_label.setWordWrap(True)
         title_column.addWidget(self.subtitle_label)
 
         header_layout.addLayout(title_column)
         header_layout.addStretch(1)
 
         self.expand_btn = QPushButton("收起日历", card)
-        self.expand_btn.setObjectName("expand_btn")
+        self.expand_btn.setObjectName("secondary_btn")
         self.expand_btn.clicked.connect(self._toggle_month_section)
         header_layout.addWidget(self.expand_btn)
 
         self.today_btn = QPushButton("回到今天", card)
-        self.today_btn.setObjectName("today_btn")
+        self.today_btn.setObjectName("secondary_btn")
         self.today_btn.clicked.connect(self._go_to_today)
         header_layout.addWidget(self.today_btn)
-
-        close_btn = QPushButton("×", card)
-        close_btn.setObjectName("close_btn")
-        close_btn.clicked.connect(self._close_from_symbol)
-        header_layout.addWidget(close_btn)
+        header_layout.addWidget(close_btn, alignment=Qt.AlignmentFlag.AlignTop)
 
         card_layout.addWidget(self.header_area)
 
@@ -382,69 +144,128 @@ class TodoPanel(QWidget):
         content_layout.setSpacing(14)
 
         left_section = QFrame(card)
-        left_section.setStyleSheet("QFrame { border: none; background: transparent; }")
+        left_section.setObjectName("section_card")
         left_layout = QVBoxLayout(left_section)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(8)
+        left_layout.setContentsMargins(16, 16, 16, 16)
+        left_layout.setSpacing(10)
 
         self.left_title = QLabel("每日任务", left_section)
         self.left_title.setObjectName("section_title")
         left_layout.addWidget(self.left_title)
 
-        self.today_list = QListWidget(left_section)
+        self.daily_summary = QLabel(left_section)
+        self.daily_summary.setObjectName("daily_summary")
+        left_layout.addWidget(self.daily_summary)
+
+        self.daily_stack = QStackedWidget(left_section)
+
+        self.task_list_page = QWidget(self.daily_stack)
+        list_page_layout = QVBoxLayout(self.task_list_page)
+        list_page_layout.setContentsMargins(0, 0, 0, 0)
+        list_page_layout.setSpacing(8)
+
+        self.today_list = QListWidget(self.task_list_page)
         self.today_list.setViewportMargins(0, 0, 0, 0)
         self.today_list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.today_list.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
         self.today_list.setWordWrap(True)
         self.today_list.setTextElideMode(Qt.TextElideMode.ElideNone)
         self.today_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.today_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.today_list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.today_list.setAccessibleName("每日任务，点击进入编辑")
         self.today_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-
-        self._today_item_delegate = _TodoItemEditDelegate(self.today_list)
-        self.today_list.setItemDelegate(self._today_item_delegate)
+        self.today_list.setItemDelegate(TodoItemDelegate(self.today_list))
+        self.today_list.setMouseTracking(True)
 
         self.today_list.itemClicked.connect(self._on_today_item_selected)
-        self.today_list.itemChanged.connect(self._on_today_item_changed)
-        self.today_list.itemDelegate().closeEditor.connect(self._on_today_editor_closed)
-        self.today_list.itemSelectionChanged.connect(self._position_selected_delete_button)
-        self.today_list.verticalScrollBar().valueChanged.connect(self._position_selected_delete_button)
-        self.today_list.horizontalScrollBar().valueChanged.connect(self._position_selected_delete_button)
         self.today_list.viewport().installEventFilter(self)
-        left_layout.addWidget(self.today_list, 1)
+        list_page_layout.addWidget(self.today_list, 1)
 
         page_row = QHBoxLayout()
         page_row.setContentsMargins(0, 0, 0, 0)
         page_row.setSpacing(6)
 
-        self.prev_page_btn = QPushButton("上一页", left_section)
+        self.prev_page_btn = QPushButton("上一页", self.task_list_page)
         self.prev_page_btn.setObjectName("todo_page_btn")
         self.prev_page_btn.clicked.connect(self._go_prev_today_page)
         page_row.addWidget(self.prev_page_btn)
 
-        self.today_page_label = QLabel("1/1", left_section)
+        self.today_page_label = QLabel("1/1", self.task_list_page)
         self.today_page_label.setObjectName("todo_page_label")
         page_row.addWidget(self.today_page_label)
 
-        self.next_page_btn = QPushButton("下一页", left_section)
+        self.next_page_btn = QPushButton("下一页", self.task_list_page)
         self.next_page_btn.setObjectName("todo_page_btn")
         self.next_page_btn.clicked.connect(self._go_next_today_page)
         page_row.addWidget(self.next_page_btn)
 
         page_row.addStretch(1)
-        left_layout.addLayout(page_row)
+        list_page_layout.addLayout(page_row)
+        self.daily_stack.addWidget(self.task_list_page)
 
-        self.delete_btn = QPushButton("", self.today_list)
-        self.delete_btn.setObjectName("icon_action_btn")
-        # self.delete_btn.setToolTip("删除当前选中事项")
-        self.delete_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.delete_btn.pressed.connect(self._delete_selected_item)
+        self.task_editor_page = QFrame(self.daily_stack)
+        self.task_editor_page.setObjectName("task_editor_page")
+        editor_layout = QVBoxLayout(self.task_editor_page)
+        editor_layout.setContentsMargins(12, 12, 12, 12)
+        editor_layout.setSpacing(10)
+
+        editor_header = QHBoxLayout()
+        editor_header.setContentsMargins(0, 0, 0, 0)
+        self.edit_state_badge = QLabel("待完成", self.task_editor_page)
+        self.edit_state_badge.setObjectName("editor_state_badge")
+        editor_header.addWidget(self.edit_state_badge)
+        editor_header.addStretch(1)
+        self.back_to_list_btn = QPushButton("← 返回列表", self.task_editor_page)
+        self.back_to_list_btn.setObjectName("back_to_list_btn")
+        self.back_to_list_btn.clicked.connect(self._leave_task_editor)
+        editor_header.addWidget(self.back_to_list_btn)
+        editor_layout.addLayout(editor_header)
+
+        self.task_editor = QTextEdit(self.task_editor_page)
+        self.task_editor.setObjectName("task_editor")
+        self.task_editor.setAcceptRichText(False)
+        self.task_editor.setWordWrapMode(
+            QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere
+        )
+        self.task_editor.setPlaceholderText("输入 HH:MM 和待办内容")
+        self.task_editor.setAccessibleName("任务时间与内容")
+        self.task_editor.setTabChangesFocus(True)
+        self.task_editor.textChanged.connect(self._on_task_editor_text_changed)
+        editor_layout.addWidget(self.task_editor, 1)
+
+        self.editor_hint = QLabel(
+            "修改会自动保存；时间格式为 HH:MM。",
+            self.task_editor_page,
+        )
+        self.editor_hint.setObjectName("editor_hint")
+        self.editor_hint.setWordWrap(True)
+        editor_layout.addWidget(self.editor_hint)
+
+        editor_actions = QHBoxLayout()
+        editor_actions.setContentsMargins(0, 0, 0, 0)
+        editor_actions.setSpacing(9)
+
+        self.delete_btn = QPushButton("删除", self.task_editor_page)
+        self.delete_btn.setObjectName("delete_task_btn")
+        self.delete_btn.setToolTip("删除当前事项")
         self.delete_btn.clicked.connect(self._delete_selected_item)
-        self.delete_btn.setFixedSize(24, 24)
-        self.delete_btn.hide()
-        self._apply_icon_button(self.delete_btn, "delete.png")
+        editor_actions.addWidget(self.delete_btn, 1)
 
-        input_action_row = QHBoxLayout()
+        self.complete_btn = QPushButton("已完成", self.task_editor_page)
+        self.complete_btn.setObjectName("complete_task_btn")
+        self.complete_btn.setToolTip("标记为已完成")
+        self.complete_btn.clicked.connect(self._toggle_selected_completion)
+        editor_actions.addWidget(self.complete_btn, 1)
+        editor_layout.addLayout(editor_actions)
+
+        self.daily_stack.addWidget(self.task_editor_page)
+        self.daily_stack.setCurrentWidget(self.task_list_page)
+        left_layout.addWidget(self.daily_stack, 1)
+
+        self.input_card = QFrame(left_section)
+        self.input_card.setObjectName("input_card")
+        input_action_row = QHBoxLayout(self.input_card)
+        input_action_row.setContentsMargins(7, 7, 7, 7)
         input_action_row.setSpacing(8)
 
         self.ddl_input = QLineEdit(left_section)
@@ -452,42 +273,51 @@ class TodoPanel(QWidget):
         self.ddl_input.setPlaceholderText("DDL HH:MM")
         self.ddl_input.setText(self._default_ddl_text())
         self.ddl_input.returnPressed.connect(self._submit_todo_input)
+        self.ddl_input.setMaxLength(5)
         input_action_row.addWidget(self.ddl_input)
 
         self.todo_input = QLineEdit(left_section)
+        self.todo_input.setObjectName("todo_input")
         self.todo_input.setPlaceholderText("输入当日待办")
         self.todo_input.returnPressed.connect(self._submit_todo_input)
+        self.todo_input.setMaxLength(MAX_TODO_TEXT_CHARS)
         input_action_row.addWidget(self.todo_input, 1)
 
-        self.upload_btn = QPushButton("", left_section)
+        self.upload_btn = QPushButton("+", left_section)
         self.upload_btn.setObjectName("icon_action_btn")
-        self.upload_btn.setToolTip("上传新增事项")
+        self.upload_btn.setToolTip("添加事项（回车）")
+        self.upload_btn.setAccessibleName("添加事项")
         self.upload_btn.clicked.connect(self._submit_todo_input)
-        self._apply_icon_button(self.upload_btn, "upload.png")
         input_action_row.addWidget(self.upload_btn)
 
-        left_layout.addLayout(input_action_row)
+        left_layout.addWidget(self.input_card)
 
         content_layout.addWidget(left_section, 1)
 
         self.right_section = QFrame(card)
-        self.right_section.setStyleSheet("QFrame { border: none; background: transparent; }")
+        self.right_section.setObjectName("section_card")
         right_layout = QVBoxLayout(self.right_section)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(8)
+        right_layout.setContentsMargins(16, 16, 16, 16)
+        right_layout.setSpacing(10)
 
         month_title = QLabel("本月日历", self.right_section)
         month_title.setObjectName("section_title")
         right_layout.addWidget(month_title)
 
-        self.calendar = QCalendarWidget(self.right_section)
+        self.calendar = TodoCalendar(self.right_section)
+        self.calendar.setLocale(QLocale(QLocale.Language.Chinese, QLocale.Country.China))
+        self.calendar.setFirstDayOfWeek(Qt.DayOfWeek.Monday)
         self.calendar.setGridVisible(False)
         self.calendar.setVerticalHeaderFormat(
-            QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader
+            TodoCalendar.VerticalHeaderFormat.NoVerticalHeader
         )
         self.calendar.setHorizontalHeaderFormat(
-            QCalendarWidget.HorizontalHeaderFormat.ShortDayNames
+            TodoCalendar.HorizontalHeaderFormat.ShortDayNames
         )
+        weekend_format = QTextCharFormat()
+        weekend_format.setForeground(QColor(WEEKEND_TEXT_COLOR))
+        self.calendar.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, weekend_format)
+        self.calendar.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, weekend_format)
         self.calendar.currentPageChanged.connect(self._on_calendar_page_changed)
         self.calendar.selectionChanged.connect(self._on_calendar_selection_changed)
         right_layout.addWidget(self.calendar)
@@ -502,7 +332,11 @@ class TodoPanel(QWidget):
         month_section_layout.addWidget(self.month_caption)
 
         self.month_list = QListWidget(self.month_section)
+        self.month_list.setItemDelegate(TodoItemDelegate(self.month_list, compact=True))
+        self.month_list.setMouseTracking(True)
         self.month_list.setSelectionMode(QListWidget.SelectionMode.NoSelection)
+        self.month_list.setWordWrap(True)
+        self.month_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         month_section_layout.addWidget(self.month_list)
 
         right_layout.addWidget(self.month_section, 1)
@@ -616,132 +450,185 @@ class TodoPanel(QWidget):
         self._fold_anim.start()
 
     def _persist_items(self):
-        return save_todo_items_by_date(self.items_by_date)
-
-    def _resolve_button_icon(self, filename):
-        icon_path = os.path.join(self.root_dir, "resource", "button", filename)
-        return icon_path if os.path.exists(icon_path) else None
-
-    def _apply_icon_button(self, button, filename):
-        icon_path = self._resolve_button_icon(filename)
-        if icon_path:
-            button.setText("")
-            button.setIcon(QIcon(icon_path))
-            button.setIconSize(QSize(20, 20))
-            return
-
-        button.setText(filename.split(".")[0])
+        saved = save_todo_items_by_date(self.items_by_date)
+        manager = getattr(self.owner_widget, "todo_reminder_manager", None)
+        if saved and manager is not None:
+            # 新增临期待办立即唤醒桌宠；完成／删除后立即解除不再需要的保护。
+            # 这里只刷新隐藏权限，不在编辑过程中主动弹出提醒抢走焦点。
+            manager.refresh_desktop_guard()
+        return saved
 
     def _clear_editing_state(self, clear_input=False, clear_selection=True):
+        self._edit_save_timer.stop()
         self._editing_index = None
+        self._editing_date_key = None
         self._last_editing_index = None
         if clear_selection:
             self.today_list.clearSelection()
             self.today_list.setCurrentRow(-1)
-        self._set_delete_slot_visible(False)
-        self._position_selected_delete_button()
+        if hasattr(self, "daily_stack"):
+            self.daily_stack.setCurrentWidget(self.task_list_page)
+        if hasattr(self, "input_card"):
+            self.input_card.show()
+        if hasattr(self, "left_title") and hasattr(self, "calendar"):
+            self._sync_daily_section_caption()
         if clear_input:
             self.todo_input.clear()
             if hasattr(self, "ddl_input"):
                 self.ddl_input.setText(self._default_ddl_text())
 
-    def _set_delete_slot_visible(self, visible):
-        if not hasattr(self, "today_list"):
-            return
+    @staticmethod
+    def _refresh_dynamic_style(widget):
+        style = widget.style()
+        style.unpolish(widget)
+        style.polish(widget)
+        widget.update()
 
-        target_visible = bool(visible)
-        if self._delete_slot_visible == target_visible:
-            return
+    def _set_editor_feedback(self, message, *, error=False):
+        self.editor_hint.setText(message)
+        self.editor_hint.setProperty("error", bool(error))
+        self._refresh_dynamic_style(self.editor_hint)
 
-        left_margin = 34 if target_visible else 0
-        self.today_list.setViewportMargins(left_margin, 0, 0, 0)
-        self._delete_slot_visible = target_visible
-        self._update_today_item_size_hints()
+    def _apply_task_editor_state(self, task, *, feedback=None):
+        completed = task.get("completed") is True
+        self.task_editor.setReadOnly(completed)
+        self.task_editor.setProperty("completed", completed)
+        self.complete_btn.setProperty("completed", completed)
+        self.edit_state_badge.setProperty("completed", completed)
+        self.complete_btn.setText("未完成" if completed else "已完成")
+        self.complete_btn.setToolTip(
+            "恢复为未完成" if completed else "保存修改并标记为已完成"
+        )
+        self.edit_state_badge.setText("已完成" if completed else "待完成")
+        self._refresh_dynamic_style(self.task_editor)
+        self._refresh_dynamic_style(self.complete_btn)
+        self._refresh_dynamic_style(self.edit_state_badge)
 
-    def _position_selected_delete_button(self):
-        if not hasattr(self, "delete_btn"):
-            return
-
-        if self._editing_index is None:
-            self._set_delete_slot_visible(False)
-            self.delete_btn.hide()
-            return
-
-        today_items = self._ensure_date_items(self._selected_date_key())
-        if self._editing_index not in self._today_visible_indexes:
-            self._set_delete_slot_visible(False)
-            self.delete_btn.hide()
-            return
-
-        current_row = self._today_visible_indexes.index(self._editing_index)
-        item = self.today_list.item(current_row)
-        if item is None:
-            self._set_delete_slot_visible(False)
-            self.delete_btn.hide()
-            return
-
-        model_index = self._visible_row_to_model_index(current_row)
-        if model_index < 0 or model_index >= len(today_items):
-            self._set_delete_slot_visible(False)
-            self.delete_btn.hide()
-            return
-
-        self._set_delete_slot_visible(True)
-
-        rect = self.today_list.visualItemRect(item)
-        if not rect.isValid() or rect.height() <= 0:
-            self.delete_btn.hide()
-            return
-
-        viewport_geo = self.today_list.viewport().geometry()
-        if rect.bottom() < 0 or rect.top() > viewport_geo.height():
-            self.delete_btn.hide()
-            return
-
-        x = max(4, viewport_geo.left() - self.delete_btn.width() - 4)
-        y = viewport_geo.top() + rect.top() + max(0, (rect.height() - self.delete_btn.height()) // 2)
-        self.delete_btn.move(x, y)
-        self.delete_btn.raise_()
-        self.delete_btn.show()
-
-    def _position_today_inline_editor(self, editor=None):
-        if editor is None:
-            editor = self.today_list.findChild(QTextEdit)
-            if editor is None:
-                editor = self.today_list.findChild(QLineEdit)
-        if editor is None:
-            return
-
-        target_item = None
-        if self._editing_index is not None and self._editing_index in self._today_visible_indexes:
-            target_row = self._today_visible_indexes.index(self._editing_index)
-            target_item = self.today_list.item(target_row)
-        if target_item is None:
-            selected_items = self.today_list.selectedItems()
-            if selected_items:
-                target_item = selected_items[0]
-            else:
-                current_row = self.today_list.currentRow()
-                if 0 <= current_row < self.today_list.count():
-                    target_item = self.today_list.item(current_row)
-
-        if target_item is None:
-            return
-
-        item_rect = self.today_list.visualItemRect(target_item)
-        if not item_rect.isValid() or item_rect.height() <= 0:
-            return
-
-        editor_width = max(120, self.today_list.viewport().width() - 4)
-        if isinstance(editor, QTextEdit):
-            editor.viewport().setAutoFillBackground(True)
-            editor_height = max(34, item_rect.height() - 4)
+        if feedback is not None:
+            self._set_editor_feedback(feedback)
+        elif completed:
+            self._set_editor_feedback("内容已锁定；可删除或恢复为未完成。")
         else:
-            editor_height = min(max(30, editor.sizeHint().height() + 6), max(30, item_rect.height() - 4))
+            self._set_editor_feedback("修改会自动保存；时间格式为 HH:MM。")
 
-        y = item_rect.top() + max(0, (item_rect.height() - editor_height) // 2)
-        editor.setGeometry(2, y, editor_width, editor_height)
-        editor.raise_()
+    def _open_task_editor(self, date_key, index):
+        tasks = self._ensure_date_items(date_key)
+        if index < 0 or index >= len(tasks):
+            self._set_status_text("未能定位当前事项，请重新选择")
+            return False
+
+        task = self._normalize_task_item(tasks[index])
+        self._edit_save_timer.stop()
+        self._editing_date_key = date_key
+        self._editing_index = index
+        self._last_editing_index = index
+
+        editor_text = f"{task['ddl']} {task['text']}" if task["ddl"] else task["text"]
+        self._editor_populating = True
+        self.task_editor.setPlainText(editor_text)
+        cursor = self.task_editor.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.task_editor.setTextCursor(cursor)
+        self._editor_populating = False
+
+        self._apply_task_editor_state(task)
+        self.daily_stack.setCurrentWidget(self.task_editor_page)
+        self.input_card.hide()
+        self.left_title.setText(f"编辑任务 · {date_key}")
+        self._set_status_text(
+            "已完成事项只能删除或恢复为未完成"
+            if task["completed"]
+            else "正在编辑，修改会自动保存"
+        )
+        if not task["completed"]:
+            QTimer.singleShot(0, self.task_editor.setFocus)
+        return True
+
+    def _on_task_editor_text_changed(self):
+        if self._editor_populating or self.task_editor.isReadOnly():
+            return
+
+        text = self.task_editor.toPlainText()
+        if len(text) > MAX_TODO_EDITOR_CHARS:
+            self._editor_populating = True
+            self.task_editor.setPlainText(text[:MAX_TODO_EDITOR_CHARS])
+            cursor = self.task_editor.textCursor()
+            cursor.movePosition(cursor.MoveOperation.End)
+            self.task_editor.setTextCursor(cursor)
+            self._editor_populating = False
+            self._set_editor_feedback(
+                f"输入已限制为 {MAX_TODO_TEXT_CHARS} 个正文字符。",
+                error=True,
+            )
+        else:
+            self._set_editor_feedback("正在输入…")
+        self._edit_save_timer.start()
+
+    def _save_current_editor(self):
+        self._edit_save_timer.stop()
+        date_key = self._editing_date_key
+        index = self._editing_index
+        if date_key is None or index is None:
+            return True
+
+        tasks = self._ensure_date_items(date_key)
+        if index < 0 or index >= len(tasks):
+            self._set_editor_feedback("事项已发生变化，请返回列表后重新选择。", error=True)
+            return False
+
+        old_task = self._normalize_task_item(tasks[index])
+        if old_task["completed"]:
+            return True
+
+        new_ddl, new_text, error_text = self._parse_editor_text(
+            self.task_editor.toPlainText(),
+            old_task["ddl"],
+        )
+        if error_text:
+            self._set_editor_feedback(error_text, error=True)
+            self._set_status_text(error_text)
+            return False
+
+        updated_task = {"ddl": new_ddl, "text": new_text, "completed": False}
+        if updated_task == old_task:
+            self._set_editor_feedback("没有未保存的修改。")
+            return True
+
+        previous_items = deepcopy(self.items_by_date)
+        tasks[index] = updated_task
+        tasks.sort(key=self._task_sort_key)
+        self.items_by_date[date_key] = tasks
+        new_index = next(
+            (task_index for task_index, task in enumerate(tasks) if task is updated_task),
+            index,
+        )
+        self._editing_index = new_index
+        self._last_editing_index = new_index
+
+        if not self._persist_items():
+            self.items_by_date = previous_items
+            self._editing_index = index
+            self._last_editing_index = index
+            self._set_editor_feedback("保存失败，请检查数据目录权限后重试。", error=True)
+            self._set_status_text("保存失败，修改未生效")
+            return False
+
+        # 切换日期期间只刷新数据标记；空的新日期不能清除旧编辑上下文。
+        if self._selected_date_key() == date_key:
+            self._refresh_today_list()
+        self._refresh_calendar_marks()
+        self._refresh_month_list()
+        self._set_editor_feedback("修改已自动保存")
+        self._set_status_text("修改已保存")
+        return True
+
+    def _leave_task_editor(self, _checked=False, *, save=True):
+        if save and not self._save_current_editor():
+            return False
+        self._clear_editing_state(clear_input=False, clear_selection=True)
+        self._refresh_today_list()
+        self._set_status_text("已返回任务列表")
+        return True
 
     def _set_status_text(self, text):
         self.subtitle_label.setText(text)
@@ -756,80 +643,22 @@ class TodoPanel(QWidget):
         return self._selected_date_qdate().toString("yyyy-MM-dd")
 
     def _default_ddl_text(self):
-        return "00:00"
+        return QTime.currentTime().toString("HH:mm")
 
-    def _normalize_ddl_text(self, raw_text):
-        text = str(raw_text).strip().replace("：", ":")
-        if not text:
-            return ""
+    # 保留原方法名作为兼容入口，数据规则只在 domain.todo 中维护一份。
+    _normalize_ddl_text = staticmethod(normalize_ddl)
+    _task_sort_key = staticmethod(task_sort_key)
+    _parse_editor_text = staticmethod(parse_editor_text)
 
-        parts = text.split(":")
-        if len(parts) != 2:
-            return ""
+    @staticmethod
+    def _normalize_task_item(task):
+        return normalize_task(task) or {"ddl": "", "text": "", "completed": False}
 
-        try:
-            hour = int(parts[0])
-            minute = int(parts[1])
-        except ValueError:
-            return ""
-
-        if hour < 0 or hour > 23 or minute < 0 or minute > 59:
-            return ""
-
-        return f"{hour:02d}:{minute:02d}"
-
-    def _split_prefixed_ddl(self, raw_text):
-        text = str(raw_text).strip().replace("：", ":")
-        if not text:
-            return "", ""
-
-        segments = text.split(None, 1)
-        if segments and ":" in segments[0]:
-            normalized_ddl = self._normalize_ddl_text(segments[0])
-            if normalized_ddl:
-                content = segments[1].strip() if len(segments) > 1 else ""
-                return normalized_ddl, content
-
-        return "", text
-
-    def _normalize_task_item(self, task):
-        if isinstance(task, dict):
-            ddl = self._normalize_ddl_text(task.get("ddl", ""))
-            text = str(task.get("text", "")).strip()
-            return {"ddl": ddl, "text": text}
-
-        ddl, text = self._split_prefixed_ddl(task)
-        return {"ddl": ddl, "text": text}
-
-    def _task_sort_key(self, task):
-        normalized_task = self._normalize_task_item(task)
-        ddl = normalized_task["ddl"]
-        if ddl:
-            try:
-                hour_str, minute_str = ddl.split(":", 1)
-                minute_of_day = int(hour_str) * 60 + int(minute_str)
-                return (0, minute_of_day, normalized_task["text"])
-            except ValueError:
-                pass
-
-        return (1, 24 * 60, normalized_task["text"])
-
-    def _normalize_task_list(self, raw_items):
-        if isinstance(raw_items, list):
-            source_items = raw_items
-        elif raw_items is None:
-            source_items = []
-        else:
-            source_items = [raw_items]
-
-        normalized_items = []
-        for raw_item in source_items:
-            task = self._normalize_task_item(raw_item)
-            if task["text"]:
-                normalized_items.append(task)
-
-        normalized_items.sort(key=self._task_sort_key)
-        return normalized_items
+    @staticmethod
+    def _normalize_task_list(raw_items):
+        source = raw_items if isinstance(raw_items, list) else ([] if raw_items is None else [raw_items])
+        items = [task for raw in source if (task := normalize_task(raw)) is not None]
+        return sorted(items, key=task_sort_key)
 
     def _ensure_date_items(self, date_key):
         normalized_items = self._normalize_task_list(self.items_by_date.get(date_key, []))
@@ -883,46 +712,15 @@ class TodoPanel(QWidget):
         if self.today_list.count() <= 0:
             return
 
-        available_width = max(80, self.today_list.viewport().width() - 16)
-        fm = self.today_list.fontMetrics()
-
-        for idx in range(self.today_list.count()):
-            item = self.today_list.item(idx)
-            if item is None:
-                continue
-
-            text_rect = fm.boundingRect(
-                QRect(0, 0, available_width, 1000),
-                Qt.TextFlag.TextWordWrap,
-                item.text(),
-            )
-            target_height = max(34, text_rect.height() + 14)
-            item.setSizeHint(QSize(0, target_height))
+        for index in range(self.today_list.count()):
+            self.today_list.item(index).setSizeHint(QSize(0, 62))
 
     def _display_task_text(self, task):
         normalized_task = self._normalize_task_item(task)
         ddl_text = normalized_task["ddl"] if normalized_task["ddl"] else "--:--"
-        return f"{ddl_text}  {normalized_task['text']}"
+        prefix = "已完成 · " if normalized_task["completed"] else ""
+        return f"{prefix}{ddl_text}  {normalized_task['text']}"
 
-    def _parse_editor_text(self, raw_text, fallback_ddl):
-        text = str(raw_text).replace("\r", "\n").replace("\n", " ").strip()
-        if not text:
-            return "", "", "待办内容不能为空"
-
-        normalized_text = text.replace("：", ":")
-        segments = normalized_text.split(None, 1)
-        if segments and ":" in segments[0]:
-            normalized_ddl = self._normalize_ddl_text(segments[0])
-            if not normalized_ddl:
-                return "", "", "DDL 格式错误，请使用 HH:MM"
-
-            content = segments[1].strip() if len(segments) > 1 else ""
-            if not content:
-                return "", "", "待办内容不能为空"
-
-            return normalized_ddl, content, ""
-
-        return fallback_ddl, normalized_text, ""
 
     def _sync_daily_section_caption(self):
         selected = self._selected_date_qdate()
@@ -944,8 +742,22 @@ class TodoPanel(QWidget):
             return
 
         today_key = self._selected_date_key()
+        existing_items = self.items_by_date.get(today_key, [])
+        if isinstance(existing_items, list) and len(existing_items) >= MAX_TODOS_PER_DATE:
+            self._set_status_text(f"单日最多添加 {MAX_TODOS_PER_DATE} 项待办")
+            return
+        if sum(
+            len(items) for items in self.items_by_date.values() if isinstance(items, list)
+        ) >= MAX_TOTAL_TODOS:
+            self._set_status_text(f"待办总数不能超过 {MAX_TOTAL_TODOS} 项")
+            return
+        if today_key not in self.items_by_date and len(self.items_by_date) >= MAX_TODO_DATES:
+            self._set_status_text(f"待办日期不能超过 {MAX_TODO_DATES} 个")
+            return
+
+        previous_items = deepcopy(self.items_by_date)
         today_items = self.items_by_date.setdefault(today_key, [])
-        today_items.append({"ddl": ddl_text, "text": text})
+        today_items.append({"ddl": ddl_text, "text": text, "completed": False})
         normalized_today_items = self._ensure_date_items(today_key)
         for idx, task in enumerate(normalized_today_items):
             if task.get("ddl") == ddl_text and task.get("text") == text:
@@ -953,40 +765,124 @@ class TodoPanel(QWidget):
                 break
         status_text = "已新增事项"
 
+        if not self._persist_items():
+            self.items_by_date = previous_items
+            self._refresh_today_list()
+            self._refresh_calendar_marks()
+            self._refresh_month_list()
+            self.ddl_input.setText(ddl_text)
+            self.todo_input.setText(text)
+            self._set_status_text("保存失败，待办未新增，请检查数据目录权限")
+            return
+
         self.todo_input.clear()
         self.ddl_input.setText(self._default_ddl_text())
-        self._persist_items()
         self._refresh_today_list()
         self._refresh_calendar_marks()
         self._refresh_month_list()
         self._set_status_text(status_text)
         self._clear_editing_state(clear_input=False)
 
-    def _delete_selected_item(self):
-        today_key = self._selected_date_key()
-        today_items = self._ensure_date_items(today_key)
-        if not today_items:
-            self._clear_editing_state(clear_input=True)
+    def _selected_model_index(self, today_items):
+        if (
+            self._editing_index is not None
+            and 0 <= self._editing_index < len(today_items)
+        ):
+            return self._editing_index
+        if (
+            self._last_editing_index is not None
+            and 0 <= self._last_editing_index < len(today_items)
+        ):
+            return self._last_editing_index
+
+        selected_items = self.today_list.selectedItems()
+        row = (
+            self.today_list.row(selected_items[0])
+            if selected_items
+            else self.today_list.currentRow()
+        )
+        return self._visible_row_to_model_index(row)
+
+    def _current_task_context(self):
+        date_key = self._editing_date_key or self._selected_date_key()
+        today_items = self._ensure_date_items(date_key)
+        if self._editing_date_key is not None:
+            index = self._editing_index if self._editing_index is not None else -1
+        else:
+            index = self._selected_model_index(today_items)
+        return date_key, today_items, index
+
+    def _toggle_selected_completion(self):
+        self._edit_save_timer.stop()
+        today_key, today_items, index = self._current_task_context()
+        if index < 0 or index >= len(today_items):
+            self._set_status_text("请先选择一条事项")
             return
 
-        index = None
-        if self._editing_index is not None and 0 <= self._editing_index < len(today_items):
-            index = self._editing_index
-        elif self._last_editing_index is not None and 0 <= self._last_editing_index < len(today_items):
-            index = self._last_editing_index
-        else:
-            selected_items = self.today_list.selectedItems()
-            if selected_items:
-                row = self.today_list.row(selected_items[0])
-            else:
-                row = self.today_list.currentRow()
+        original_task = self._normalize_task_item(today_items[index])
+        previous_items = deepcopy(self.items_by_date)
+        task = dict(original_task)
+        editor_is_open = (
+            self._editing_date_key is not None
+            and self.daily_stack.currentWidget() is self.task_editor_page
+        )
+        if editor_is_open and not original_task["completed"]:
+            parsed_ddl, parsed_text, error_text = self._parse_editor_text(
+                self.task_editor.toPlainText(),
+                original_task["ddl"],
+            )
+            if error_text:
+                self._set_editor_feedback(error_text, error=True)
+                self._set_status_text(error_text)
+                return
+            task["ddl"] = parsed_ddl
+            task["text"] = parsed_text
 
-            index = self._visible_row_to_model_index(row)
+        task["completed"] = not task["completed"]
+        today_items[index] = task
+        today_items.sort(key=self._task_sort_key)
+        self.items_by_date[today_key] = today_items
+        new_index = next(
+            (task_index for task_index, item in enumerate(today_items) if item is task),
+            index,
+        )
+        if not self._persist_items():
+            self.items_by_date = previous_items
+            self._editing_index = index
+            self._last_editing_index = index
+            self._refresh_today_list()
+            self._refresh_calendar_marks()
+            self._refresh_month_list()
+            if editor_is_open:
+                self._apply_task_editor_state(original_task)
+                self._set_editor_feedback("保存失败，完成状态未改变。", error=True)
+            self._set_status_text("保存失败，完成状态未改变")
+            return
 
-        if index is None or index < 0 or index >= len(today_items):
+        self._editing_index = new_index
+        self._last_editing_index = new_index
+        self._refresh_today_list()
+        self._refresh_calendar_marks()
+        self._refresh_month_list()
+        feedback = "已标记为完成" if task["completed"] else "已恢复为未完成"
+        if editor_is_open:
+            self._apply_task_editor_state(task, feedback=feedback)
+            if not task["completed"]:
+                QTimer.singleShot(0, self.task_editor.setFocus)
+        self._set_status_text(feedback)
+
+    def _delete_selected_item(self):
+        self._edit_save_timer.stop()
+        today_key, today_items, index = self._current_task_context()
+        if not today_items:
+            self._clear_editing_state(clear_input=False)
+            return
+
+        if index < 0 or index >= len(today_items):
             self._set_status_text("请先点击一条事项后再删除")
             return
 
+        previous_items = deepcopy(self.items_by_date)
         today_items.pop(index)
         if not today_items:
             self.items_by_date.pop(today_key, None)
@@ -994,106 +890,27 @@ class TodoPanel(QWidget):
             self.items_by_date[today_key] = sorted(today_items, key=self._task_sort_key)
         self._last_editing_index = None
 
-        self.todo_input.clear()
-        self._persist_items()
+        if not self._persist_items():
+            self.items_by_date = previous_items
+            self._refresh_today_list()
+            self._refresh_calendar_marks()
+            self._refresh_month_list()
+            if self._editing_date_key is not None:
+                self._set_editor_feedback("保存失败，事项未删除。", error=True)
+            self._set_status_text("保存失败，事项未删除")
+            return
+
+        self._clear_editing_state(clear_input=False)
         self._refresh_today_list()
         self._refresh_calendar_marks()
         self._refresh_month_list()
-        self._clear_editing_state(clear_input=True)
         self._set_status_text("已删除事项")
 
     def _on_today_item_selected(self, item):
         row = self.today_list.row(item)
         index = self._visible_row_to_model_index(row)
-        today_items = self._ensure_date_items(self._selected_date_key())
-        if 0 <= index < len(today_items):
-            self.today_list.setCurrentItem(item)
-            item.setSelected(True)
-            self._editing_index = index
-            self._last_editing_index = index
-            self._position_selected_delete_button()
-            self.today_list.editItem(item)
-            QTimer.singleShot(0, self._position_selected_delete_button)
-            QTimer.singleShot(0, self._bind_today_inline_editor)
-            self._set_status_text("已进入编辑（可输入 HH:MM 后空格修改 DDL）")
-
-    def _bind_today_inline_editor(self):
-        editor = self.today_list.findChild(QTextEdit)
-        if editor is not None:
-            self._position_today_inline_editor(editor)
-            return
-
-        editor = self.today_list.findChild(QLineEdit)
-        if editor is None:
-            return
-
-        try:
-            editor.returnPressed.disconnect(self._on_today_editor_return_pressed)
-        except TypeError:
-            pass
-        editor.returnPressed.connect(self._on_today_editor_return_pressed)
-        self._position_today_inline_editor(editor)
-
-    def _on_today_editor_return_pressed(self):
-        self._finish_today_inline_edit(save=True, clear_selection=True)
-
-    def _finish_today_inline_edit(self, save=True, clear_selection=True):
-        editor = self.today_list.findChild(QTextEdit)
-        if editor is None:
-            editor = self.today_list.findChild(QLineEdit)
-        if editor is not None:
-            delegate = self.today_list.itemDelegate()
-            if save:
-                delegate.commitData.emit(editor)
-            delegate.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
-
-        self._clear_editing_state(clear_input=False, clear_selection=clear_selection)
-        self._set_status_text("已退出编辑模式")
-
-    def _on_today_item_changed(self, item):
-        if self._suppress_item_changed:
-            return
-
-        today_key = self._selected_date_key()
-        row = self.today_list.row(item)
-        index = self._visible_row_to_model_index(row)
-        today_items = self._ensure_date_items(today_key)
-        if index < 0 or index >= len(today_items):
-            return
-
-        old_task = self._normalize_task_item(today_items[index])
-        new_ddl, new_text, error_text = self._parse_editor_text(item.text(), old_task["ddl"])
-        if error_text:
-            self._suppress_item_changed = True
-            item.setText(self._display_task_text(old_task))
-            self._suppress_item_changed = False
-            self._set_status_text(error_text)
-            return
-
-        updated_task = {"ddl": new_ddl, "text": new_text}
-        if updated_task == old_task:
-            if item.text() != self._display_task_text(old_task):
-                self._suppress_item_changed = True
-                item.setText(self._display_task_text(old_task))
-                self._suppress_item_changed = False
-            return
-
-        today_items[index] = updated_task
-        today_items.sort(key=self._task_sort_key)
-        self.items_by_date[today_key] = today_items
-        for idx, task in enumerate(today_items):
-            if task == updated_task:
-                self._jump_to_today_index(idx)
-                break
-        self._persist_items()
-        self._refresh_today_list()
-        self._refresh_calendar_marks()
-        self._refresh_month_list()
-        self._set_status_text("已保存修改")
-
-    def _on_today_editor_closed(self, *_):
-        self._editing_index = None
-        self._position_selected_delete_button()
+        if index >= 0:
+            self._open_task_editor(self._selected_date_key(), index)
 
     def _today_key(self):
         return date.today().isoformat()
@@ -1117,6 +934,11 @@ class TodoPanel(QWidget):
         self._today_visible_indexes = []
         today_items = self._ensure_date_items(self._selected_date_key())
         total_items = len(today_items)
+        completed_count = sum(task.get("completed") is True for task in today_items)
+        self.daily_summary.setText(
+            f"{total_items - completed_count:02d} 项待完成    /    {completed_count:02d} 项已完成"
+            if total_items else "今天的空白，留给值得做的事。"
+        )
         self._update_today_pagination_state(total_items)
 
         if not today_items:
@@ -1130,21 +952,23 @@ class TodoPanel(QWidget):
         start = self._today_page_index * self._today_page_size
         end = min(total_items, start + self._today_page_size)
 
-        self._suppress_item_changed = True
         for model_index in range(start, end):
-            task = today_items[model_index]
+            task = self._normalize_task_item(today_items[model_index])
             item = QListWidgetItem(self._display_task_text(task))
-            item.setFlags(
-                Qt.ItemFlag.ItemIsEnabled
-                | Qt.ItemFlag.ItemIsSelectable
-                | Qt.ItemFlag.ItemIsEditable
-            )
+            item.setData(Qt.ItemDataRole.UserRole, task)
+            item.setToolTip(self._display_task_text(task))
+            flags = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+            item.setFlags(flags)
+            if task["completed"]:
+                completed_font = item.font()
+                completed_font.setStrikeOut(True)
+                item.setFont(completed_font)
+                item.setForeground(QBrush(QColor(P.completed)))
+                item.setBackground(QBrush(QColor(P.completed_bg)))
             self.today_list.addItem(item)
             self._today_visible_indexes.append(model_index)
-        self._suppress_item_changed = False
 
         self._update_today_item_size_hints()
-        self._position_selected_delete_button()
 
     def _refresh_month_caption(self):
         year = self.calendar.yearShown()
@@ -1167,83 +991,21 @@ class TodoPanel(QWidget):
             for task in tasks:
                 normalized_task = self._normalize_task_item(task)
                 ddl_text = normalized_task["ddl"] if normalized_task["ddl"] else "--:--"
-                self.month_list.addItem(f"{day.day:02d}日  {ddl_text}  {normalized_task['text']}")
+                prefix = "已完成 · " if normalized_task["completed"] else ""
+                item = QListWidgetItem(
+                    f"{prefix}{day.day:02d}日  {ddl_text}  {normalized_task['text']}"
+                )
+                item.setData(Qt.ItemDataRole.UserRole, normalized_task)
+                item.setToolTip(item.text())
+                if normalized_task["completed"]:
+                    completed_font = item.font()
+                    completed_font.setStrikeOut(True)
+                    item.setFont(completed_font)
+                    item.setForeground(QBrush(QColor(P.completed)))
+                self.month_list.addItem(item)
 
     def _refresh_calendar_marks(self):
-        for marked_date in self._marked_dates:
-            self.calendar.setDateTextFormat(marked_date, QTextCharFormat())
-        self._marked_dates.clear()
-
-        shown_year = self.calendar.yearShown()
-        shown_month = self.calendar.monthShown()
-        first_day = QDate(shown_year, shown_month, 1)
-        if not first_day.isValid():
-            return
-        day_count = first_day.daysInMonth()
-
-        # 日历可视网格里的“非本月”日期统一用浅灰底色。
-        first_week_day = self.calendar.firstDayOfWeek()
-        first_week_day_num = int(getattr(first_week_day, "value", first_week_day))
-        leading_days = (first_day.dayOfWeek() - first_week_day_num + 7) % 7
-        # QCalendarWidget 在 1 号恰好位于每周首列时，会额外显示上一周作为首行。
-        if leading_days == 0:
-            leading_days = 7
-        grid_start = first_day.addDays(-leading_days)
-
-        out_month_format = QTextCharFormat()
-        out_month_format.setBackground(QColor("#f1f1f1"))
-        out_month_format.setForeground(QColor("#2f2220"))
-
-        for idx in range(42):
-            qdate = grid_start.addDays(idx)
-            if qdate.year() == shown_year and qdate.month() == shown_month:
-                continue
-            self.calendar.setDateTextFormat(qdate, out_month_format)
-            self._marked_dates.append(qdate)
-
-        month_light_format = QTextCharFormat()
-        month_light_format.setBackground(QColor("#fff1ef"))
-        month_light_format.setForeground(QColor("#2f2220"))
-
-        for day in range(1, day_count + 1):
-            qdate = QDate(shown_year, shown_month, day)
-            self.calendar.setDateTextFormat(qdate, month_light_format)
-            self._marked_dates.append(qdate)
-
-        task_format = QTextCharFormat()
-        task_format.setBackground(QColor("#ffcdc8"))
-        task_format.setForeground(QColor("#2f2220"))
-
-        for date_key, tasks in self.items_by_date.items():
-            if not tasks:
-                continue
-            try:
-                parsed = date.fromisoformat(date_key)
-            except ValueError:
-                continue
-
-            if parsed.year != shown_year or parsed.month != shown_month:
-                continue
-
-            qdate = QDate(parsed.year, parsed.month, parsed.day)
-            self.calendar.setDateTextFormat(qdate, task_format)
-            self._marked_dates.append(qdate)
-
-        today = QDate.currentDate()
-        if today.year() == shown_year and today.month() == shown_month:
-            today_format = QTextCharFormat()
-            today_format.setBackground(QColor("#ff9a91"))
-            today_format.setForeground(QColor("#2f2220"))
-            self.calendar.setDateTextFormat(today, today_format)
-            self._marked_dates.append(today)
-
-        selected = self.calendar.selectedDate()
-        if selected.isValid():
-            selected_format = QTextCharFormat()
-            selected_format.setBackground(QColor("#ffe36e"))
-            selected_format.setForeground(QColor("#2f2220"))
-            self.calendar.setDateTextFormat(selected, selected_format)
-            self._marked_dates.append(selected)
+        self.calendar.refresh_marks(self.items_by_date)
 
     def _on_calendar_page_changed(self, year, month):
         self._refresh_month_caption()
@@ -1251,6 +1013,17 @@ class TodoPanel(QWidget):
         self._refresh_calendar_marks()
 
     def _on_calendar_selection_changed(self):
+        previous_editor_date = self._editing_date_key
+        if previous_editor_date is not None and not self._save_current_editor():
+            previous_qdate = QDate.fromString(previous_editor_date, "yyyy-MM-dd")
+            if previous_qdate.isValid():
+                self.calendar.blockSignals(True)
+                self.calendar.setSelectedDate(previous_qdate)
+                self.calendar.blockSignals(False)
+                self._refresh_calendar_marks()
+            self._set_status_text("修改尚未保存，请修正后再切换日期")
+            return
+
         selected = self.calendar.selectedDate()
         self._today_page_index = 0
         self._clear_editing_state(clear_input=True)
@@ -1290,29 +1063,33 @@ class TodoPanel(QWidget):
             self.expand_btn.setText("展开日历")
         self.today_btn.setVisible(self._month_expanded)
 
+    def prepare_for_shutdown(self):
+        """整程序退出前保存编辑草稿，并显式放行窗口关闭事件。"""
+        if not self._save_current_editor():
+            self._set_status_text("修改尚未保存，请修正编辑内容或保存问题后再退出")
+            return False
+        self._stop_drag()
+        self._allow_close = True
+        return True
+
     def _close_from_symbol(self):
         self._stop_drag()
-        if callable(self.on_close_callback):
-            self.on_close_callback()
+        if self._editing_date_key is not None and not self._save_current_editor():
+            self._set_status_text("修改尚未保存，请修正后再关闭")
+            return
         self._allow_close = True
-        self.close()
-        self._allow_close = False
+        try:
+            closed = self.close()
+        finally:
+            self._allow_close = False
+        # 真正关闭后再解锁菜单和恢复待机，避免可见性检查误判面板仍在打开。
+        if closed and callable(self.on_close_callback):
+            self.on_close_callback()
 
     def eventFilter(self, obj, event):
         if obj is self.today_list.viewport():
             if event.type() == QEvent.Type.Resize:
                 self._update_today_item_size_hints()
-                self._position_today_inline_editor()
-                self._position_selected_delete_button()
-
-            if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-                pos = event.position().toPoint()
-                if self.today_list.itemAt(pos) is None:
-                    editor = self.today_list.findChild(QTextEdit)
-                    if editor is None:
-                        editor = self.today_list.findChild(QLineEdit)
-                    if editor is not None:
-                        self._finish_today_inline_edit(save=True, clear_selection=True)
 
         if obj in self._drag_handles:
             if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
@@ -1358,13 +1135,15 @@ class TodoPanel(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self.keep_inside_screen(reference_point=QCursor.pos())
-        QTimer.singleShot(0, self.todo_input.setFocus)
+        if self._editing_date_key is not None and not self.task_editor.isReadOnly():
+            QTimer.singleShot(0, self.task_editor.setFocus)
+        else:
+            QTimer.singleShot(0, self.todo_input.setFocus)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape:
-            editor = self.today_list.findChild(QLineEdit)
-            if editor is not None:
-                self._finish_today_inline_edit(save=True, clear_selection=True)
+            if self._editing_date_key is not None:
+                self._leave_task_editor(save=True)
             else:
                 self._close_from_symbol()
             event.accept()

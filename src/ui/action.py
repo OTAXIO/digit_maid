@@ -3,7 +3,8 @@ from PyQt6.QtGui import QAction, QActionGroup
 from PyQt6.QtCore import QTimer, QObject, QEvent, QPoint, QSettings, Qt
 import os
 from src.config import ConfigError, load_menu_config
-from src.core.paths import config_path, runtime_root
+from src.core.paths import config_path
+from src.core.numeric import bounded_float
 from src.function import startup, codex_status
 from src.menu import MenuConfig
 from src.menu.circular_builder import build_circular_items
@@ -11,7 +12,8 @@ from src.menu.qt_builder import populate_qmenu
 from src.services import app_launcher as open_app
 from src.services import screenshot as screen_shot
 from src.input import choice_dialog
-from src.input.choice_dialog import load_dialog_theme
+from src.ui.theme import P, load_dialog_theme
+from src.ui.theme.styles import list_menu_style
 from src.input.circular_menu import CircularMenuWidget
 from .menu_controller import OptionMenuController
 from .todo_panel import TodoPanel
@@ -128,6 +130,8 @@ class MaidActions:
 
     def on_todo_panel_closed(self):
         self._set_todo_panel_open_state(False)
+        if getattr(self.parent, "is_dying", False):
+            return
         controller = getattr(self.parent, "menu_controller", None)
         menu_open = controller.is_menu_open if controller is not None else False
         if (
@@ -307,7 +311,12 @@ class MaidActions:
         bottom_y = self.parent.y() + self.parent.height()
 
         source_size = getattr(self.parent, "_source_frame_size", None)
-        base_render_scale = float(getattr(self.parent, "base_render_scale", 0.5))
+        base_render_scale = bounded_float(
+            getattr(self.parent, "base_render_scale", 0.5),
+            default=0.5,
+            minimum=0.05,
+            maximum=5.0,
+        )
         if source_size is not None and hasattr(source_size, "isEmpty") and not source_size.isEmpty():
             base_height = max(1, int(round(source_size.height() * base_render_scale)))
         else:
@@ -331,17 +340,14 @@ class MaidActions:
         return QPoint(current_center.x(), center_y)
 
     def _menu_scale_from_maid_scale(self, maid_scale):
-        try:
-            scale = float(maid_scale)
-        except (TypeError, ValueError):
-            scale = 1.0
+        scale = bounded_float(maid_scale, default=1.0, minimum=0.2, maximum=5.0)
 
         # 放大时按 0.75 幅跟随；缩小时按 1:1 跟随，仅保留下限 0.4
         if scale >= 1.0:
             mapped = 1.0 + (scale - 1.0) * 0.75
         else:
             mapped = scale
-        return max(0.4, mapped)
+        return bounded_float(mapped, default=1.0, minimum=0.4, maximum=4.0)
 
     def _shift_menu_anchor_up(self, anchor_point):
         shifted = QPoint(anchor_point)
@@ -397,7 +403,20 @@ class MaidActions:
             "codex_status": self.show_codex_status,
         }
 
+    def can_open_menu(self):
+        """所有菜单入口共用权限检查，提示不得打断正在拖动／下落的动作。"""
+        if getattr(self.parent, "is_dying", False) or getattr(self.parent, "_edge_hidden", False):
+            return False
+        controller = getattr(self.parent, "menu_controller", None)
+        if (self._is_todo_panel_visible() or getattr(self.parent, "_todo_panel_open", False)
+                or (controller is not None and controller.is_todo_panel_open)):
+            self.dialogue.show_message("待办", "请先关闭待办面板，再打开菜单。")
+            return False
+        return controller is None or controller.allows("allow_open_menu")
+
     def show_context_menu(self, global_pos):
+        if not self.can_open_menu():
+            return False
         # 拦截：如果气泡菜单已经存在并且开着，重复右击则关闭它（相当于开关切换）
         if hasattr(self, "circular_menu") and self.circular_menu is not None:
             if getattr(self.circular_menu, "isVisible", lambda: False)():
@@ -425,64 +444,7 @@ class MaidActions:
             if always_show_attr is not None:
                 menu.setAttribute(always_show_attr, True)
         scale = self._menu_scale_from_maid_scale(getattr(self.parent, "user_scale", 1.0))
-        border_px = max(1, int(2 * scale))
-        radius_px = max(6, int(10 * scale))
-        menu_pad_px = max(2, int(5 * scale))
-        item_vpad_px = max(2, int(5 * scale))
-        item_hpad_px = max(8, int(20 * scale))
-        item_radius_px = max(4, int(5 * scale))
-        sep_h_px = max(1, int(2 * scale))
-        sep_margin_v_px = max(2, int(5 * scale))
-        sep_margin_h_px = max(4, int(10 * scale))
-        font_px = max(12, int(14 * scale))
-
-        menu_bg_css = "background-color: rgba(250, 250, 250, 220);"
-
-        # 尝试应用 dialog_style.yaml 中的背景
-        bg_path = theme.get("background", "")
-        if bg_path:
-            bg_path = os.path.normpath(bg_path.replace("\\", "/"))
-            root_dir = str(runtime_root())
-            if not os.path.isabs(bg_path):
-                bg_path = os.path.join(root_dir, bg_path)
-            bg_path = os.path.normpath(bg_path)
-            
-            if os.path.exists(bg_path):
-                bg_url = bg_path.replace("\\", "/")
-                # 为 QMenu 及其子菜单设置统一样式
-                menu_bg_css = (
-                    f'background-image: url("{bg_url}");'
-                    "background-repeat: no-repeat;"
-                    "background-position: left top;"
-                    "background-color: rgba(250, 250, 250, 220);"
-                )
-
-        menu_qss = f"""
-            QMenu {{
-                {menu_bg_css}
-                border: {border_px}px solid #ff3b30;
-                border-radius: {radius_px}px;
-                padding: {menu_pad_px}px;
-            }}
-            QMenu::item {{
-                padding: {item_vpad_px}px {item_hpad_px}px {item_vpad_px}px {item_hpad_px}px;
-                color: #333;
-                font-weight: bold;
-                font-size: {font_px}px;
-                border-radius: {item_radius_px}px;
-            }}
-            QMenu::item:selected {{
-                background-color: #ff3b30;
-                color: white;
-            }}
-            QMenu::separator {{
-                height: {sep_h_px}px;
-                background: #ff3b30;
-                margin: {sep_margin_v_px}px {sep_margin_h_px}px {sep_margin_v_px}px {sep_margin_h_px}px;
-            }}
-        """
-        # 设置当前菜单和子菜单的样式
-        menu.setStyleSheet(menu_qss)
+        menu.setStyleSheet(list_menu_style(scale))
 
         menu_config = self._read_menu_config()
         app_menu = menu.addMenu("APP")
@@ -623,6 +585,9 @@ class MaidActions:
             QTimer.singleShot(0, menu.raise_)
             menu.exec(self._shift_menu_anchor_up(global_pos))
 
+            if getattr(self.parent, "is_dying", False):
+                return
+
             if getattr(self.parent, "_custom_scale_adjusting", False):
                 # 预览态下若菜单意外关闭，不要回 idle；保持交互态，允许继续滚轮调节后再手动保存/退出
                 self.parent.menu_interact_mode = True
@@ -649,6 +614,8 @@ class MaidActions:
 
     def show_circular_menu(self, global_pos):
         """用半圆形菜单展开相同的选项"""
+        if not self.can_open_menu():
+            return False
         menu_config = self._read_menu_config()
         app_sub_items = build_circular_items(
             menu_config.applications,
@@ -665,7 +632,7 @@ class MaidActions:
         fall_mode_sub_items = [
             {
                 'label': label,
-                'text_color': "#e32e2e" if mode == current_mode else 'white',
+                'text_color': P.accent if mode == current_mode else 'white',
                 'action': lambda m=mode: self._set_fall_mode(m)
             }
             for mode, label in self.FALL_MODE_LABELS.items()
@@ -675,7 +642,7 @@ class MaidActions:
         idle_mode_sub_items = [
             {
                 'label': label,
-                'text_color': "#e32e2e" if mode == current_idle_mode else 'white',
+                'text_color': P.accent if mode == current_idle_mode else 'white',
                 'action': lambda m=mode: self._set_idle_mode(m)
             }
             for mode, label in self.IDLE_MODE_LABELS.items()
@@ -738,6 +705,8 @@ class MaidActions:
         
     def on_circular_menu_closed(self):
         self._set_circular_menu_open_state(False)
+        if getattr(self.parent, "is_dying", False):
+            return
         if getattr(self.parent, "_custom_scale_adjusting", False):
             # 预览进行中禁止通过关闭菜单回到 idle，必须走“保存/返回”完成事务
             self.parent.menu_interact_mode = True
@@ -763,6 +732,9 @@ class MaidActions:
             save_path = os.path.join(os.path.expanduser("~"), "Pictures", "Screenshots")
         elif choice == "none":
             self.dialogue.show_message("屏幕截图", "已取消截图保存")
+            return
+        else:
+            self.dialogue.show_message("屏幕截图", "无效的保存位置，已取消截图")
             return
 
         print(f"正在识别屏幕... 保存到: {choice}")
@@ -813,6 +785,9 @@ class MaidActions:
         elif choice == "none":
             self.dialogue.show_message("屏幕截图", "已取消截图保存")
             return
+        else:
+            self.dialogue.show_message("屏幕截图", "无效的保存位置，已取消截图")
+            return
 
         print(f"正在识别屏幕... 保存到: {choice}")
         
@@ -838,16 +813,8 @@ class MaidActions:
         QTimer.singleShot(300, capture_and_restore)
 
     def trigger_quit(self):
-        """播放退出动画后再退出程序"""
-        if getattr(self.parent, "is_dying", False):
-            return
-            
-        self.parent.is_dying = True
-        
-        # 尝试播放 die 动画，如果不成功（缺少配置或文件）则直接退出
-        success = self.parent.play_action("die", force_loop=False)
-        if not success:
-            QApplication.instance().quit()
+        """退出状态、草稿保存与动画兜底由主窗口统一处理。"""
+        return self.parent.request_quit()
 
     def _open_configured_launcher(self, name, dialogue_title):
         self.parent.play_action("open_app")

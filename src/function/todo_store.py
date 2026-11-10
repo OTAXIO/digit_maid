@@ -1,3 +1,5 @@
+"""待办文件存储：兼容旧格式、约束容量并原子替换，失败时保留原文件。"""
+
 import os
 from datetime import date, timedelta
 
@@ -6,65 +8,20 @@ from PyQt6.QtCore import QStandardPaths
 from src.core.json_store import JsonStoreError, atomic_write_json, read_json_file
 
 
+from src.domain.todo import (
+    MAX_TODO_TEXT_CHARS, MAX_TODOS_PER_DATE, MAX_TODO_DATES, MAX_TOTAL_TODOS,
+    # 兼容旧的私有名称；统一规则供 UI、读盘和写盘共同使用。
+    normalize_ddl as _normalize_ddl_time,
+    normalize_task as _normalize_task_item,
+    task_sort_key as _task_sort_key,
+)
+
+
 MAX_TODO_FILE_BYTES = 2 * 1024 * 1024
 
 
-def _normalize_ddl_time(raw_ddl):
-    if raw_ddl is None:
-        return ""
-
-    text = str(raw_ddl).strip().replace("：", ":")
-    if not text:
-        return ""
-
-    parts = text.split(":")
-    if len(parts) != 2:
-        return ""
-
-    try:
-        hour = int(parts[0])
-        minute = int(parts[1])
-    except ValueError:
-        return ""
-
-    if hour < 0 or hour > 23 or minute < 0 or minute > 59:
-        return ""
-
-    return f"{hour:02d}:{minute:02d}"
-
-
-def _normalize_task_item(item):
-    if isinstance(item, dict):
-        text = str(item.get("text", "")).strip()
-        ddl = _normalize_ddl_time(item.get("ddl", ""))
-    else:
-        raw_text = str(item).strip().replace("：", ":")
-        ddl = ""
-        text = raw_text
-
-        segments = raw_text.split(None, 1)
-        if segments and ":" in segments[0]:
-            parsed_ddl = _normalize_ddl_time(segments[0])
-            if parsed_ddl:
-                ddl = parsed_ddl
-                text = segments[1].strip() if len(segments) > 1 else ""
-
-    if not text:
-        return None
-
-    return {"ddl": ddl, "text": text}
-
-
-def _task_sort_key(task):
-    ddl = str(task.get("ddl", "")).strip()
-    if ddl:
-        try:
-            hour_str, minute_str = ddl.split(":", 1)
-            minute_of_day = int(hour_str) * 60 + int(minute_str)
-            return (0, minute_of_day, task.get("text", ""))
-        except ValueError:
-            pass
-    return (1, 24 * 60, task.get("text", ""))
+class TodoDataLimitError(ValueError):
+    """待保存内容超出容量或结构限制。"""
 
 
 def _get_app_data_dir():
@@ -111,49 +68,94 @@ def _build_default_items():
     return items
 
 
-def _normalize_items(items_by_date):
+def _normalize_items(items_by_date, *, strict_limits=False):
     normalized = {}
     if not isinstance(items_by_date, dict):
+        if strict_limits:
+            raise TodoDataLimitError("待办数据必须按日期组织")
         return normalized
 
-    for date_key, values in items_by_date.items():
-        try:
-            normalized_date = date.fromisoformat(str(date_key).strip()).isoformat()
-        except ValueError:
+    total_items = 0
+    for date_index, (date_key, values) in enumerate(items_by_date.items()):
+        if date_index >= MAX_TODO_DATES:
+            if strict_limits:
+                raise TodoDataLimitError(f"待办日期不能超过 {MAX_TODO_DATES} 个")
+            break
+
+        raw_date_key = str(date_key).strip()
+        if len(raw_date_key) != 10:
+            if strict_limits:
+                raise TodoDataLimitError(f"待办日期无效: {raw_date_key[:32]}")
             continue
+        try:
+            normalized_date = date.fromisoformat(raw_date_key).isoformat()
+        except ValueError:
+            if strict_limits:
+                raise TodoDataLimitError(f"待办日期无效: {raw_date_key[:32]}")
+            continue
+
+        if strict_limits and normalized_date in normalized:
+            raise TodoDataLimitError(f"待办日期重复: {normalized_date}")
 
         if isinstance(values, str):
             raw_items = [values]
         elif isinstance(values, list):
             raw_items = values
         else:
+            if strict_limits:
+                raise TodoDataLimitError(f"{normalized_date} 的待办必须是列表")
             continue
+
+        existing_items = normalized.get(normalized_date, [])
+        available_slots = MAX_TODOS_PER_DATE - len(existing_items)
+        if len(raw_items) > available_slots:
+            if strict_limits:
+                raise TodoDataLimitError(
+                    f"单日待办不能超过 {MAX_TODOS_PER_DATE} 项"
+                )
+            raw_items = raw_items[:available_slots]
 
         cleaned_items = []
         for item in raw_items:
             normalized_item = _normalize_task_item(item)
-            if normalized_item is not None:
-                cleaned_items.append(normalized_item)
+            if normalized_item is None:
+                if strict_limits:
+                    raise TodoDataLimitError(f"{normalized_date} 包含无效待办")
+                continue
+            if total_items >= MAX_TOTAL_TODOS:
+                if strict_limits:
+                    raise TodoDataLimitError(
+                        f"待办总数不能超过 {MAX_TOTAL_TODOS} 项"
+                    )
+                return normalized
+            cleaned_items.append(normalized_item)
+            total_items += 1
 
         if cleaned_items:
-            normalized[normalized_date] = sorted(cleaned_items, key=_task_sort_key)
+            normalized[normalized_date] = sorted(
+                [*existing_items, *cleaned_items],
+                key=_task_sort_key,
+            )
 
     return normalized
 
 
 def save_todo_items_by_date(items_by_date):
-    normalized = _normalize_items(items_by_date)
-    payload = {"items_by_date": normalized}
-    data_path = get_todo_data_path()
     try:
-        atomic_write_json(data_path, payload)
+        normalized = _normalize_items(items_by_date, strict_limits=True)
+        payload = {"items_by_date": normalized}
+        data_path = get_todo_data_path()
+        atomic_write_json(data_path, payload, max_bytes=MAX_TODO_FILE_BYTES)
         return True
-    except (OSError, TypeError, ValueError):
+    except (JsonStoreError, OSError, TypeError, ValueError):
         return False
 
 
 def load_todo_items_by_date():
-    data_path = get_todo_data_path()
+    try:
+        data_path = get_todo_data_path()
+    except OSError:
+        return _build_default_items()
     if not os.path.exists(data_path):
         default_items = _build_default_items()
         save_todo_items_by_date(default_items)
@@ -170,3 +172,45 @@ def load_todo_items_by_date():
     # 保留损坏或过大的原文件供用户恢复，不用默认模板覆盖它。
     default_items = _build_default_items()
     return default_items
+
+
+def complete_todo_item(date_key, ddl, text):
+    """Mark one exact active item completed without deleting its content."""
+
+    return set_todo_item_completed(date_key, ddl, text, completed=True)
+
+
+def set_todo_item_completed(date_key, ddl, text, *, completed):
+    """Update the completed state of one matching item and persist it."""
+
+    items_by_date = load_todo_items_by_date()
+    raw_date = str(date_key).strip()
+    if len(raw_date) != 10:
+        return False
+    try:
+        normalized_date = date.fromisoformat(raw_date).isoformat()
+    except ValueError:
+        return False
+    normalized_target = _normalize_task_item({"ddl": ddl, "text": text})
+    if normalized_target is None:
+        return False
+
+    tasks = list(items_by_date.get(normalized_date, []))
+    for index, raw_task in enumerate(tasks):
+        normalized_task = _normalize_task_item(raw_task)
+        if normalized_task is None:
+            continue
+        if (
+            normalized_task["ddl"] != normalized_target["ddl"]
+            or normalized_task["text"] != normalized_target["text"]
+            or normalized_task["completed"] is bool(completed)
+        ):
+            continue
+        tasks[index] = {
+            "ddl": normalized_task["ddl"],
+            "text": normalized_task["text"],
+            "completed": bool(completed),
+        }
+        items_by_date[normalized_date] = tasks
+        return save_todo_items_by_date(items_by_date)
+    return False

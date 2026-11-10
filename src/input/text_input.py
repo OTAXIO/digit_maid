@@ -1,14 +1,17 @@
 from PyQt6.QtWidgets import (
-    QInputDialog,
     QLineEdit,
     QDialog,
-    QVBoxLayout,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
     QDoubleSpinBox,
 )
 from PyQt6.QtCore import Qt
+
+from src.core.numeric import bounded_float, bounded_int
+from src.ui.theme.dialogs import ThemedDialog
+
+
+MAX_TEXT_INPUT_CHARS = 4096
+MAX_DOUBLE_INPUT_ABS = 1.0e12
+MAX_DOUBLE_INPUT_DECIMALS = 12
 
 def get_text_input(parent_widget, title="输入", label="请输入内容:"):
     """
@@ -22,11 +25,57 @@ def get_text_input(parent_widget, title="输入", label="请输入内容:"):
     Returns:
         str: 用户输入的文本。如果用户取消，则返回 None。
     """
-    text, ok = QInputDialog.getText(parent_widget, title, label, QLineEdit.EchoMode.Normal, "")
-    
-    if ok and text:
-        return text.strip()
+    dialog = ThemedDialog(title, label, parent_widget)
+    editor = QLineEdit(dialog)
+    editor.setMaxLength(MAX_TEXT_INPUT_CHARS)
+    dialog.content_layout.addWidget(editor)
+    dialog.add_action("取消", dialog.reject)
+    dialog.add_action("确定", dialog.accept, primary=True)
+    dialog.finish_layout()
+    editor.setFocus()
+
+    if dialog.exec() == QDialog.DialogCode.Accepted:
+        text = editor.text().strip()
+        if text:
+            return text
     return None
+
+
+def _normalize_double_input_options(value, min_value, max_value, decimals, step):
+    minimum = bounded_float(
+        min_value,
+        default=0.0,
+        minimum=-MAX_DOUBLE_INPUT_ABS,
+        maximum=MAX_DOUBLE_INPUT_ABS,
+    )
+    maximum = bounded_float(
+        max_value,
+        default=10.0,
+        minimum=-MAX_DOUBLE_INPUT_ABS,
+        maximum=MAX_DOUBLE_INPUT_ABS,
+    )
+    if minimum > maximum:
+        minimum, maximum = maximum, minimum
+
+    decimal_places = bounded_int(
+        decimals,
+        default=1,
+        minimum=0,
+        maximum=MAX_DOUBLE_INPUT_DECIMALS,
+    )
+    step_value = bounded_float(
+        step,
+        default=max(10.0 ** (-decimal_places), 0.1),
+        minimum=10.0 ** (-MAX_DOUBLE_INPUT_DECIMALS),
+        maximum=MAX_DOUBLE_INPUT_ABS,
+    )
+    initial_value = bounded_float(
+        value,
+        default=minimum,
+        minimum=minimum,
+        maximum=maximum,
+    )
+    return initial_value, minimum, maximum, decimal_places, step_value
 
 
 def get_double_input(
@@ -40,90 +89,29 @@ def get_double_input(
     step=0.1,
 ):
     """弹出一个自定义数值输入框，返回 float；取消时返回 None。"""
-    dialog = QDialog(parent_widget)
-    dialog.setWindowTitle(title)
-    dialog.setModal(True)
-    dialog.setMinimumWidth(360)
-    dialog.setStyleSheet(
-        """
-        QDialog {
-            background-color: rgba(255, 248, 245, 245);
-            border: 2px solid #ff3b30;
-            border-radius: 12px;
-        }
-        QLabel {
-            color: #4a2b2b;
-            font-size: 14px;
-            font-weight: 700;
-        }
-        QDoubleSpinBox {
-            background: white;
-            border: 2px solid #ffb3ad;
-            border-radius: 10px;
-            padding: 8px 10px;
-            font-size: 16px;
-            font-weight: 700;
-            color: #2b2b2b;
-        }
-        QPushButton {
-            min-width: 96px;
-            padding: 8px 14px;
-            border-radius: 10px;
-            font-size: 13px;
-            font-weight: 700;
-        }
-        QPushButton#ok_btn {
-            background-color: #ff3b30;
-            color: white;
-            border: none;
-        }
-        QPushButton#ok_btn:hover {
-            background-color: #ff5a52;
-        }
-        QPushButton#cancel_btn {
-            background-color: #f2e7e5;
-            color: #6a4a4a;
-            border: 1px solid #d7c2bf;
-        }
-        QPushButton#cancel_btn:hover {
-            background-color: #eadedb;
-        }
-        """
+    value, min_value, max_value, decimals, step = _normalize_double_input_options(
+        value,
+        min_value,
+        max_value,
+        decimals,
+        step,
     )
-
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(16, 16, 16, 14)
-    layout.setSpacing(12)
-
-    label_widget = QLabel(label, dialog)
-    layout.addWidget(label_widget)
+    dialog = ThemedDialog(title, label, parent_widget)
 
     spin = QDoubleSpinBox(dialog)
-    spin.setDecimals(max(0, int(decimals)))
-    spin.setRange(float(min_value), float(max_value))
-    spin.setSingleStep(float(step))
-    clamped_value = max(float(min_value), min(float(max_value), float(value)))
-    spin.setValue(clamped_value)
+    spin.setDecimals(decimals)
+    spin.setRange(min_value, max_value)
+    spin.setSingleStep(step)
+    spin.setValue(value)
     spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
     spin.selectAll()
-    layout.addWidget(spin)
-
-    btn_row = QHBoxLayout()
-    btn_row.addStretch(1)
-
-    cancel_btn = QPushButton("取消", dialog)
-    cancel_btn.setObjectName("cancel_btn")
-    cancel_btn.clicked.connect(dialog.reject)
-    btn_row.addWidget(cancel_btn)
-
-    ok_btn = QPushButton("确定", dialog)
-    ok_btn.setObjectName("ok_btn")
-    ok_btn.clicked.connect(dialog.accept)
-    btn_row.addWidget(ok_btn)
-
-    layout.addLayout(btn_row)
+    dialog.content_layout.addWidget(spin)
+    dialog.add_action("取消", dialog.reject)
+    dialog.add_action("确定", dialog.accept, primary=True)
+    dialog.finish_layout()
+    spin.setFocus()
 
     if dialog.exec() == QDialog.DialogCode.Accepted:
         value = spin.value()
-        return round(value, max(0, int(decimals)))
+        return round(value, decimals)
     return None

@@ -9,14 +9,19 @@ from PyQt6.QtGui import QMovie, QTransform
 import sys
 
 from src.config import ConfigError, load_animation_config
+from src.core.numeric import bounded_float, bounded_int
 from src.core.paths import runtime_root
 from src.ui.dialogue import DialogueSystem
 from src.ui.action import MaidActions
 from src.ui.menu_controller import OptionMenuController
+from src.ui.todo_reminder import TodoReminderManager
+from src.ui.shutdown import ShutdownController
 
 class MaidWindow(QWidget):
     def __init__(self):
         super().__init__()
+        self.is_dying = False
+        self.shutdown_controller = ShutdownController(self)
         self.is_macos = sys.platform == "darwin"
         self.always_on_top = self._load_always_on_top_setting()
 
@@ -32,6 +37,7 @@ class MaidWindow(QWidget):
         self.current_action = "idle"
         self._edge_hidden = False
         self._edge_hidden_side = None
+        self._deadline_guard_active = False
         self._todo_panel_open = False
         self._is_dragging = False
         self._is_double_click = False
@@ -124,6 +130,7 @@ class MaidWindow(QWidget):
             self.play_action("idle")
             
         self._reset_inactivity_timer()
+        self.todo_reminder_manager = TodoReminderManager(self)
 
 #--------------------------------窗口层级与菜单状态----------------------------------------
     def _keep_on_top(self):
@@ -223,7 +230,7 @@ class MaidWindow(QWidget):
         return todo_panel is not None and bool(getattr(todo_panel, "isVisible", lambda: False)())
 
     def _operation_allowed(self, operation_name):
-        if self._edge_hidden:
+        if self.is_dying or self._edge_hidden:
             return False
 
         controller = getattr(self, "menu_controller", None)
@@ -232,6 +239,34 @@ class MaidWindow(QWidget):
         return controller.allows(operation_name)
 
 #--------------------------------贴边隐藏逻辑----------------------------------------
+    def set_deadline_guard_active(self, active):
+        """Keep the pet fully visible while an unfinished DDL is close."""
+
+        active = bool(active)
+        changed = self._deadline_guard_active != active
+        self._deadline_guard_active = active
+        if not active:
+            return changed
+
+        hidden_side = self._edge_hidden_side if self._edge_hidden else None
+        should_raise = changed or hidden_side is not None or not self.isVisible()
+        if hidden_side is not None:
+            self._wake_from_edge_hidden_mode()
+            screen_geo = self.screen().availableGeometry()
+            margin = 24
+            if hidden_side == "left":
+                target_x = screen_geo.left() + margin
+            else:
+                target_x = screen_geo.right() - self.width() - margin + 1
+            target_y = max(screen_geo.top(), min(self.y(), self._bottom_y_limit()))
+            self.move(target_x, target_y)
+
+        if not self.isVisible():
+            self.show()
+        if should_raise:
+            self.raise_()
+        return changed
+
     def _edge_hide_side_for_x(self, x=None, tolerance=2):
         if x is None:
             x = self.x()
@@ -262,6 +297,15 @@ class MaidWindow(QWidget):
         self.move(target_x, target_y)
 
     def _enter_edge_hidden_mode(self, side):
+        if self.is_dying or self._custom_scale_adjusting:
+            return False
+        # 隐藏前读取最新待办，避免 30 秒定时检查的间隙误入临期隐藏状态。
+        manager = getattr(self, "todo_reminder_manager", None)
+        if manager is not None:
+            manager.refresh_desktop_guard()
+        if self._deadline_guard_active:
+            return False
+
         side = str(side).lower()
         if side not in ("left", "right"):
             return False
@@ -360,6 +404,9 @@ class MaidWindow(QWidget):
             return {}
 
     def play_action(self, action_name, force_loop=None, is_flipped=None):
+        # 退出是终态：菜单收尾、落地、待机等迟到回调不能覆盖 die 动画。
+        if self.is_dying and action_name != "die":
+            return False
         # 隐藏态期间只允许维持 hide 动作；其余动作需等点击唤醒后再执行。
         if self._edge_hidden and action_name != "hide":
             return False
@@ -396,7 +443,10 @@ class MaidWindow(QWidget):
 
         # 新增：允许在 yaml 里用逗号分隔配置多个动作，并在播放时随机抽取其中一个
         if isinstance(gif_file, str) and "," in gif_file:
-            gif_file = random.choice([f.strip() for f in gif_file.split(",")])
+            candidates = [f.strip() for f in gif_file.split(",") if f.strip()]
+            if not candidates:
+                return False
+            gif_file = random.choice(candidates)
 
         gif_path = os.path.join(self.root_dir, base_dir_rel, gif_file)
         if not os.path.exists(gif_path):
@@ -491,7 +541,12 @@ class MaidWindow(QWidget):
         self.move(new_x, new_y)
 
     def _clamp_user_scale(self, value):
-        return max(self.min_user_scale, min(self.max_user_scale, value))
+        return bounded_float(
+            value,
+            default=1.0,
+            minimum=self.min_user_scale,
+            maximum=self.max_user_scale,
+        )
 
     def _load_persisted_user_scale(self):
         settings = QSettings("DigitMaid", "DigitMaid")
@@ -567,7 +622,8 @@ class MaidWindow(QWidget):
         if delta == 0:
             return False
 
-        step_count = int(delta / 120)
+        delta = bounded_int(delta, default=0, minimum=-12000, maximum=12000)
+        step_count = delta // 120 if delta >= 0 else -((-delta) // 120)
         if step_count == 0:
             step_count = 1 if delta > 0 else -1
 
@@ -792,8 +848,10 @@ class MaidWindow(QWidget):
     def set_maid_scale_factor(self, value):
         try:
             target_scale = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False, "请输入 0.2 到 5.0 之间的数字"
+        if not math.isfinite(target_scale):
+            return False, "请输入有限的缩放数字"
 
         self.user_scale = self._clamp_user_scale(target_scale)
         if self._apply_user_scale_to_current_movie():
@@ -839,6 +897,10 @@ class MaidWindow(QWidget):
                 self._on_action_finished()
 
     def _on_action_finished(self):
+        # 退出判定必须先于隐藏、预览、菜单和下落分支，否则会重播循环动作。
+        if self.is_dying:
+            self.shutdown_controller.finish()
+            return
         if self._edge_hidden:
             self._stop_inactivity_timer(reset_stage=True)
             self.wander_timer.stop()
@@ -870,6 +932,12 @@ class MaidWindow(QWidget):
                 self._ensure_keyboard_stand_animation()
             return
 
+        # 待办面板允许拖动和下落；物理动作优先于待办的交互待机状态。
+        if self._is_falling and not self._is_at_bottom_boundary(tolerance=0):
+            if self.current_action != "fly":
+                self.play_action("fly", force_loop=True)
+            return
+
         # 菜单打开期间锁定为 interact，避免动作结束后误回 idle
         if self._is_menu_ui_active():
             self._stop_inactivity_timer(reset_stage=True)
@@ -879,23 +947,14 @@ class MaidWindow(QWidget):
                 self.current_movie.start()
             return
 
-        # 下落阶段若动作结束，保持 fly 直到真正落地
-        if self._is_falling and not self._is_at_bottom_boundary(tolerance=0):
-            if self.current_action != "fly":
-                self.play_action("fly", force_loop=True)
-            return
-
         if self.current_loop:
             # 循环动作：重头继续播放
             if self.current_movie is not None:
                 self.current_movie.start()
         else:
-            if getattr(self, "is_dying", False):
-                QApplication.instance().quit()
-            else:
-                # 非循环动作结束后回到 idle，play_action 内部会自动接管并重新启动计时器
-                if self.current_action != "idle":
-                    self.play_action("idle")
+            # 非循环动作结束后回到 idle，play_action 内部会自动接管并重新启动计时器
+            if self.current_action != "idle":
+                self.play_action("idle")
 
 #--------------------------------待机状态机--------------------------------
     def _on_wander_tick(self):
@@ -987,6 +1046,12 @@ class MaidWindow(QWidget):
             self.inactivity_timer.stop()
             return
 
+        duration_ms = bounded_int(
+            duration_ms,
+            default=15000,
+            minimum=1,
+            maximum=2_147_483_647,
+        )
         self._inactivity_deadline = time.monotonic() + (duration_ms / 1000.0)
         self.inactivity_timer.start(duration_ms)
 
@@ -1144,12 +1209,7 @@ class MaidWindow(QWidget):
                 self.dialogue_system.show_message("控制移动", "控制移动中，按 Esc 退出后再操作。")
             return False
 
-        if self._is_todo_panel_effectively_open():
-            self.menu_interact_mode = True
-            self._stop_inactivity_timer(reset_stage=True)
-            self.wander_timer.stop()
-            self.play_action("interact", force_loop=True)
-            self.dialogue_system.show_message("待办", "请先点击待办框右上角关闭按钮。")
+        if not self.maid_actions.can_open_menu():
             return False
 
         # 容忍 GIF 帧尺寸切换带来的轻微 y 抖动，避免贴底边视觉上到位却偶发判定失败。
@@ -1580,8 +1640,21 @@ class MaidWindow(QWidget):
         super().wheelEvent(event)
 
 #--------------------------------窗口控制事件--------------------------------
+    def request_quit(self):
+        return self.shutdown_controller.request_quit()
+
+    def closeEvent(self, event):
+        # 系统关闭窗口（如 Alt+F4）和菜单关闭共用同一条退出路径。
+        if self.shutdown_controller.finished:
+            event.accept()
+        else:
+            event.ignore()
+            self.request_quit()
+
     def force_on_top(self):
         """强制将窗口保持在屏幕最顶层"""
+        if self.is_dying:
+            return
         self.show()
 
         if not self.always_on_top and self.is_macos:
