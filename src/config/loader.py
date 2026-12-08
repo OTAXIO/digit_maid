@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from src.config.base import ConfigError, clean_scalar, load_yaml_mapping
+from src.config.base import clean_scalar, load_yaml_mapping
 from src.core.paths import config_path, resource_path, runtime_root
 
 

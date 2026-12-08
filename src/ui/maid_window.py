@@ -426,7 +426,6 @@ class MaidWindow(QWidget):
         # 只要切换动作，就先暂停待机计时；如果是回到 idle，再重新开始计时
         self._stop_inactivity_timer(reset_stage=True)
 
-        base_dir_rel = self.anim_cfg.get("base_dir", "resource/wisdel/皮肤素材/可用素材")
         actions = self.anim_cfg.get("actions", {})
         loops = self.anim_cfg.get("loops", {})
 

@@ -468,7 +468,7 @@ class CircularMenuWidget(QWidget):
             anim.setEasingCurve(QEasingCurve.Type.OutBack)
             anim.start(QPropertyAnimation.DeletionPolicy.KeepWhenStopped)
 
-            setattr(btn, 'anim', anim)
+            btn.anim = anim
             btn.set_target_pos(tar_x, tar_y, angle)
 
             def make_callback(item_meta):
