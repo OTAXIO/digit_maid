@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Optional
 
 from src.config.base import ConfigError, clean_scalar, load_yaml_mapping
+from src.config.loader import load_private_config
 from src.core.paths import config_path
 from src.menu.model import BUILTIN_TOOL_ACTIONS, MenuConfig, MenuEntry
 
@@ -16,14 +18,24 @@ MAX_MENU_DEPTH = 4
 MAX_TARGETS_PER_LAUNCHER = 20
 
 
-def load_menu_config(path: Optional[Path] = None) -> MenuConfig:
-    """Load ``menu.yaml`` and validate both top-level menu sections."""
+def load_menu_config(path: Optional[Path] = None, private_path: Optional[Path] = None) -> MenuConfig:
+    """Load ``menu.yaml`` and validate both top-level menu sections.
+
+    默认还会合并本地 ``private.yaml`` 的 ``menus`` 段（个人安装路径等，不上传仓库）；
+    显式传入 ``path`` 时只读该文件，除非同时给出 ``private_path``。
+    """
 
     source = Path(path) if path is not None else config_path("menu.yaml")
     payload = load_yaml_mapping(source)
     raw_sections = payload.get("menus")
     if not isinstance(raw_sections, dict):
         raise ConfigError("menus 必须是包含 APP 和 TOOL 的映射")
+    if path is None or private_path is not None:
+        private_sections = load_private_config(private_path).get("menus")
+        if private_sections is not None:
+            if not isinstance(private_sections, dict):
+                raise ConfigError("private.yaml 中的 menus 必须是映射")
+            raw_sections = _merge_menu_trees(raw_sections, private_sections)
 
     raw_applications = raw_sections.get("APP", {})
     raw_tools = raw_sections.get("TOOL", {})
@@ -45,6 +57,24 @@ def load_menu_config(path: Optional[Path] = None) -> MenuConfig:
         seen_launchers=seen_launchers,
     )
     return MenuConfig(applications=applications, tools=tools)
+
+
+def _merge_menu_trees(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    """把个人菜单并入公共菜单：同名启动项把个人路径排在前面，同名分类递归合并，其余直接新增。"""
+
+    merged = deepcopy(base)
+    for key, value in extra.items():
+        current = merged.get(key)
+        if isinstance(current, dict) and isinstance(value, dict):
+            if isinstance(current.get("launch"), list) and isinstance(value.get("launch"), list):
+                merged[key] = {"launch": list(dict.fromkeys([*value["launch"], *current["launch"]]))}
+            elif not ({"launch", "action"} & (set(current) | set(value))):
+                merged[key] = _merge_menu_trees(current, value)
+            else:
+                merged[key] = deepcopy(value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
 
 
 def load_launch_paths(path: Optional[Path] = None) -> dict[str, list[str]]:

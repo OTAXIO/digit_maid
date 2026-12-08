@@ -50,6 +50,9 @@ class ShutdownController(QObject):
         manager = getattr(self.maid, "todo_reminder_manager", None)
         if manager is not None:
             manager.stop()
+        sync_manager = getattr(self.maid, "notion_sync_manager", None)
+        if sync_manager is not None:
+            sync_manager.stop()
         self.maid.dialogue_system.hide_dialogue()
         menu = getattr(actions, "circular_menu", None)
         if menu is not None:

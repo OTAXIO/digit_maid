@@ -32,12 +32,24 @@ services → 操作系统边界           config → 受限 YAML 解析
 | 临期窗口与倒计时 | `src/domain/reminders.py` | 纯计算，可独立测试 |
 | 提醒窗口与计时器 | `src/ui/todo_reminder.py` | 只消费临期计算结果，不重复解析时间 |
 | 待办持久化 | `src/function/todo_store.py` | 文件容量、原子写入、坏文件保留 |
+| Notion 同步合并规则 | `src/domain/todo_sync.py` | 本地、远端、上次同步记录三方比较；纯计算，不访问网络或文件 |
+| Notion 一轮同步与同步记录 | `src/function/notion_sync.py` | 执行远端写入、持久化 base 与待应用的本地变化 |
+| Notion 接口与令牌 | `src/services/notion_client.py`、`notion_credentials.py`、`notion_setup.py` | REST 请求与限速重试、属性转换、本机加密存令牌、命令行向导 |
+| Notion 同步调度 | `src/ui/notion_sync.py` | 定时触发后台线程；待办面板打开时不同步，结果回到 UI 线程再写本地 |
 | 系统应用与截图 | `src/services/` | 配置白名单、参数数组、文件系统边界 |
 | 桌宠行为 | `src/ui/maid_window.py` | 动画、移动、缩放、边缘隐藏与桌面保护 |
 | 统一退出 | `src/ui/shutdown.py` | 草稿保存、停止调度、关闭放行、动画结束与超时兜底 |
 | 交互权限 | `src/ui/menu_controller.py` | 分别控制拖动、下落、待机和打开菜单，不把待办可见性当作全面锁定 |
 
 旧的 `src.function.todo_store` 及 `src.ui.todo_reminder` 导入入口仍兼容；公共数据规则已经转到 `domain/`。`choice_dialog.load_dialog_theme` 也保留为兼容入口，新代码应从 `ui.theme` 导入。
+
+## 个人信息与配置
+
+- 含个人信息的设置（Notion 数据库 ID、个人路径等）只写在 `config/private.yaml`，由 `load_private_config()` 读取；文件缺失时按功能关闭处理。
+- 菜单：`menu.yaml` 只放通用安装位置；个人安装路径写在 `private.yaml` 的 `menus` 段，由 `load_menu_config()` 合并（同名启动项个人路径在前，同名分类递归合并）。
+- `config/private.yaml` 已加入 `.gitignore`，三个平台的打包脚本也会跳过它。**不要提交或上传这个文件**，也不要把其中内容复制进其他会提交的配置、文档或测试。
+- 仓库只维护模板 `config/private.example.yaml`：只写字段、默认值和中文说明。新增个人配置项时同步更新模板。
+- 令牌等凭据不写进任何文件，由 `src/services/notion_credentials.py` 存入系统加密存储，也可以用环境变量提供。
 
 ## 关键状态约束
 
