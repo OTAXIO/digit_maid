@@ -158,7 +158,7 @@ class CompanionManager(QObject):
         self._schedule_proactive()
         if self._pet_can_act():
             self.maid.play_action("think", force_loop=True)
-        self.maid.dialogue_system.show_message(SPEAKER, "嗯……让本小姐想想。", duration_ms=30000)
+        self.maid.dialogue_system.say("嗯……让本小姐想想。", duration_ms=30000)
         return self._send(text)
 
     def speak_proactively(self):
@@ -210,7 +210,7 @@ class CompanionManager(QObject):
 
     def _present(self, reply):
         duration = min(15000, max(4000, 2500 + 160 * len(reply.say)))
-        self.maid.dialogue_system.show_message(SPEAKER, reply.say, duration_ms=duration)
+        self.maid.dialogue_system.say(reply.say, duration_ms=duration)
         if reply.action and reply.action != "idle" and self._pet_can_act():
             self.maid.play_action(reply.action, force_loop=reply.action in LOOPING_REPLY_ACTIONS)
         else:

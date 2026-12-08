@@ -201,6 +201,9 @@ class _FakeDialogue:
     def show_message(self, title, content, duration_ms=0):
         self.messages.append((title, content))
 
+    def say(self, content, duration_ms=0):
+        self.messages.append(("维维美", content))
+
 
 class _FakeMaid:
     def __init__(self):

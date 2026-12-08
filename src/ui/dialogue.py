@@ -15,10 +15,16 @@ from src.ui.theme.widgets import keep_on_screen
 
 
 DEFAULT_MESSAGE_DURATION_MS = 2000
+TYPEWRITER_INTERVAL_MS = 38
+
+
+def _plain_to_html(text):
+    return html.escape(text).replace("\n", "<br>")
 
 
 class SpeechBubble(QWidget):
-    def __init__(self, text, target_widget, duration_ms=DEFAULT_MESSAGE_DURATION_MS, on_closed=None):
+    def __init__(self, text, target_widget, duration_ms=DEFAULT_MESSAGE_DURATION_MS, on_closed=None,
+                 reveal_text=None):
         super().__init__(None)
         self.target = target_widget
         self._on_closed = on_closed
@@ -60,6 +66,30 @@ class SpeechBubble(QWidget):
         self.timer.start(bounded_int(duration_ms, default=DEFAULT_MESSAGE_DURATION_MS,
                                      minimum=1000, maximum=60000))
         self._sync_with_target(force=True)
+
+        # 逐字显示：尺寸已按全文算好，之后只替换文字，气泡不会边打字边长高。
+        self._reveal_text = reveal_text or ""
+        self._revealed = 0
+        self.reveal_timer = QTimer(self)
+        self.reveal_timer.timeout.connect(self._reveal_next)
+        if self._reveal_text:
+            self.label.setText("")
+            self.reveal_timer.start(TYPEWRITER_INTERVAL_MS)
+
+    def _reveal_next(self):
+        self._revealed += 1
+        self.label.setText(_plain_to_html(self._reveal_text[: self._revealed]))
+        if self._revealed >= len(self._reveal_text):
+            self.reveal_timer.stop()
+
+    def mousePressEvent(self, event):
+        # 点一下：没打完先显示全文，已显示完则关闭。
+        if self.reveal_timer.isActive():
+            self._revealed = len(self._reveal_text) - 1
+            self._reveal_next()
+        else:
+            self.close()
+        event.accept()
 
     @staticmethod
     def _menu_scale_from_maid_scale(maid_scale):
@@ -135,6 +165,7 @@ class SpeechBubble(QWidget):
         # 隐藏顶层窗口不会自动停止 QTimer；关闭时同时停止跟随并销毁。
         self.follow_timer.stop()
         self.timer.stop()
+        self.reveal_timer.stop()
         super().closeEvent(event)
         # 在对象仍完好时通知持有者；不要改用 destroyed 信号，析构途中回调 Python 在 Windows 上会访问已释放内存。
         callback, self._on_closed = self._on_closed, None
@@ -151,9 +182,18 @@ class DialogueSystem:
     def show_message(self, title, content, duration_ms=DEFAULT_MESSAGE_DURATION_MS):
         self.hide_dialogue()
         safe_title = html.escape(str(title)[:200])
-        safe_content = html.escape(str(content)[:4096]).replace("\n", "<br>")
+        safe_content = _plain_to_html(str(content)[:4096])
         text = f'<b>{safe_title}</b><br><span style="color:{P.muted}">{safe_content}</span>'
-        bubble = SpeechBubble(text, self.parent, duration_ms=duration_ms, on_closed=self._clear_bubble)
+        self._show(SpeechBubble(text, self.parent, duration_ms=duration_ms, on_closed=self._clear_bubble))
+
+    def say(self, content, duration_ms=DEFAULT_MESSAGE_DURATION_MS):
+        """角色台词：不带标题、正文用主色，逐字显示。"""
+        self.hide_dialogue()
+        content = str(content)[:4096]
+        self._show(SpeechBubble(_plain_to_html(content), self.parent, duration_ms=duration_ms,
+                                on_closed=self._clear_bubble, reveal_text=content))
+
+    def _show(self, bubble):
         self.current_bubble = bubble
         bubble.show()
 
