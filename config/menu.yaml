@@ -1,5 +1,6 @@
 # APP 与 TOOL 是两个独立菜单区；二者都可以使用映射创建多层分类。
 # launch 是安全启动白名单，action 是程序内置工具标识。
+# 这里只写通用安装位置；自己电脑上的个人安装路径写进 config/private.yaml 的 menus 段（不上传）。
 menus:
   APP:
     计算器:
@@ -30,7 +31,6 @@ menus:
         - cloudmusic.exe
         - C:\Program Files (x86)\Netease\CloudMusic\cloudmusic.exe
         - C:\Program Files\Netease\CloudMusic\cloudmusic.exe
-        - D:\Program Files (x86)\Netease\CloudMusic\cloudmusic.exe
         - C:\Netease\CloudMusic\cloudmusic.exe
         - /Applications/NeteaseMusic.app
         - /Applications/NetEaseMusic.app
@@ -41,12 +41,10 @@ menus:
         launch:
           - C:\Program Files (x86)\Steam\steam.exe
           - C:\Program Files\Steam\steam.exe
-          - E:\steam\steam.exe
           - /Applications/Steam.app
           - steam
       鹰角启动:
         launch:
-          - E:\GAME\Hypergryph Launcher\Launcher.exe
           - C:\Program Files (x86)\Hypergryph Launcher\Launcher.exe
           - C:\Program Files\Hypergryph Launcher\Launcher.exe
           - /Applications/明日方舟.app

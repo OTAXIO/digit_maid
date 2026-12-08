@@ -18,9 +18,10 @@ DEFAULT_MESSAGE_DURATION_MS = 2000
 
 
 class SpeechBubble(QWidget):
-    def __init__(self, text, target_widget, duration_ms=DEFAULT_MESSAGE_DURATION_MS):
+    def __init__(self, text, target_widget, duration_ms=DEFAULT_MESSAGE_DURATION_MS, on_closed=None):
         super().__init__(None)
         self.target = target_widget
+        self._on_closed = on_closed
         self.ui_scale = 0.0
         self.theme = load_dialog_theme()
         self.arrow_side = "left"
@@ -135,6 +136,10 @@ class SpeechBubble(QWidget):
         self.follow_timer.stop()
         self.timer.stop()
         super().closeEvent(event)
+        # 在对象仍完好时通知持有者；不要改用 destroyed 信号，析构途中回调 Python 在 Windows 上会访问已释放内存。
+        callback, self._on_closed = self._on_closed, None
+        if callback is not None:
+            callback(self)
         self.deleteLater()
 
 
@@ -148,13 +153,12 @@ class DialogueSystem:
         safe_title = html.escape(str(title)[:200])
         safe_content = html.escape(str(content)[:4096]).replace("\n", "<br>")
         text = f'<b>{safe_title}</b><br><span style="color:{P.muted}">{safe_content}</span>'
-        bubble = SpeechBubble(text, self.parent, duration_ms=duration_ms)
+        bubble = SpeechBubble(text, self.parent, duration_ms=duration_ms, on_closed=self._clear_bubble)
         self.current_bubble = bubble
-        bubble.destroyed.connect(lambda: self._clear_bubble(bubble))
         bubble.show()
 
     def _clear_bubble(self, bubble):
-        # 旧气泡延迟销毁时，不能把刚创建的新气泡引用一起清掉。
+        # 旧气泡关闭时，不能把刚创建的新气泡引用一起清掉。
         if self.current_bubble is bubble:
             self.current_bubble = None
 
