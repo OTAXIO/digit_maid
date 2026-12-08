@@ -423,9 +423,6 @@ class MaidWindow(QWidget):
         if action_name == "idle" and self._get_fall_mode() != "none" and not self._is_at_bottom_boundary(tolerance=0):
             return False
 
-        # 只要切换动作，就先暂停待机计时；如果是回到 idle，再重新开始计时
-        self._stop_inactivity_timer(reset_stage=True)
-
         actions = self.anim_cfg.get("actions", {})
         loops = self.anim_cfg.get("loops", {})
 
@@ -437,7 +434,7 @@ class MaidWindow(QWidget):
             animations = self.anim_cfg.get("animations", {})
             action_cfg = animations.get(action_name) or animations.get("idle")
             if not action_cfg:
-                return
+                return False
             gif_file = action_cfg.get("file", "")
             loop_value = action_cfg.get("loop", True)
 
@@ -453,6 +450,10 @@ class MaidWindow(QWidget):
         clip = self.sprite_library.clip(random.choice(available))
         if clip is None:
             return False
+
+        # 素材确认可用后才切换：失败时保留当前动作和待机计时，避免桌宠卡在无计时的状态。
+        # 切换动作会暂停待机计时；回到 idle 时在末尾重新开始。
+        self._stop_inactivity_timer(reset_stage=True)
 
         anchor = self._anchor_global()
         if self.current_movie is not None:
