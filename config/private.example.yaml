@@ -1,0 +1,35 @@
+# 个人配置模板（可以上传，不含任何个人信息）
+#
+# 使用方法：把本文件复制为同目录下的 private.yaml，再填入自己的信息。
+# 打包后的 exe 不含个人配置：把 private.yaml 放在 exe 所在文件夹即可生效。
+#   PowerShell：Copy-Item config/private.example.yaml config/private.yaml
+#   bash/zsh： cp config/private.example.yaml config/private.yaml
+#
+# private.yaml 已写入 .gitignore，只保存在本机，不会提交到 GitHub，
+# 也不会被打进安装包。以后凡是个人信息（数据库 ID、个人路径等）都写在 private.yaml。
+# Notion 令牌不要写在任何文件里：运行 python -m src.services.notion_setup 保存到本机加密存储。
+
+# Notion 同步（可选）。待办会同步到一个 Notion 数据库，在 Notion Calendar 中添加该数据库即可按日期查看。
+notion_sync:
+  # 改为 true 并重启桌宠后开始同步
+  enabled: false
+  # 数据库网址中 ?v= 之前的 32 位 ID，例如 https://www.notion.so/<这里>?v=...
+  database_id: ""
+  # 同步间隔（分钟），1–1440
+  interval_minutes: 5
+  # 数据库属性名：标题、日期（可含时间）、完成（勾选框）
+  title_property: 名称
+  date_property: 日期
+  done_property: 完成
+
+# 个人菜单（可选）：与 config/menu.yaml 的 menus 结构相同，启动时合并。
+# 同名启动项会把这里的路径排在前面优先尝试；也可以新增自己的分类和启动项。
+# 示例（去掉行首的 # 后按自己的安装位置修改）：
+# menus:
+#   APP:
+#     网易云:
+#       launch:
+#         - D:\你的安装目录\cloudmusic.exe
+#     我的软件:
+#       launch:
+#         - D:\Tools\MyApp\MyApp.exe

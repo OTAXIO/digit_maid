@@ -132,6 +132,9 @@ class MaidActions:
         self._set_todo_panel_open_state(False)
         if getattr(self.parent, "is_dying", False):
             return
+        sync_manager = getattr(self.parent, "notion_sync_manager", None)
+        if sync_manager is not None:
+            sync_manager.on_todo_panel_closed()
         controller = getattr(self.parent, "menu_controller", None)
         menu_open = controller.is_menu_open if controller is not None else False
         if (

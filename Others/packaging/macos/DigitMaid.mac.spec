@@ -11,7 +11,10 @@ a = Analysis(
     binaries=[],
     datas=[
         (str(REPO_ROOT / 'resource'), 'resource'),
-        (str(REPO_ROOT / 'config'), 'config'),
+    ] + [
+        # 逐个打包配置文件；本地的 private.yaml 含个人信息，绝不打进安装包。
+        (str(path), 'config') for path in sorted((REPO_ROOT / 'config').iterdir())
+        if path.is_file() and path.name != 'private.yaml'
     ],
     hiddenimports=[],
     hookspath=[],

@@ -15,6 +15,7 @@ from src.ui.dialogue import DialogueSystem
 from src.ui.action import MaidActions
 from src.ui.menu_controller import OptionMenuController
 from src.ui.todo_reminder import TodoReminderManager
+from src.ui.notion_sync import NotionSyncManager
 from src.ui.shutdown import ShutdownController
 
 class MaidWindow(QWidget):
@@ -131,6 +132,7 @@ class MaidWindow(QWidget):
             
         self._reset_inactivity_timer()
         self.todo_reminder_manager = TodoReminderManager(self)
+        self.notion_sync_manager = NotionSyncManager(self)
 
 #--------------------------------窗口层级与菜单状态----------------------------------------
     def _keep_on_top(self):

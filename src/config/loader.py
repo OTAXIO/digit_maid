@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import math
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
@@ -167,4 +168,65 @@ def load_todo_reminder_config(path: Optional[Path] = None) -> dict[str, Any]:
             24.0 * 60,
         )
     )
+    return config
+
+
+DEFAULT_NOTION_SYNC_CONFIG = {
+    "enabled": False,
+    "database_id": "",
+    "interval_minutes": 5,
+    "title_property": "名称",
+    "date_property": "日期",
+    "done_property": "完成",
+}
+
+
+PRIVATE_CONFIG_FILENAME = "private.yaml"
+
+
+def private_config_path() -> Path:
+    """源码运行读 config/private.yaml；打包版读 exe 同目录的 private.yaml。
+
+    安装包刻意不含个人配置，放在 exe 旁边便于修改，也不会随替换 exe 丢失。
+    """
+
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / PRIVATE_CONFIG_FILENAME
+    return config_path(PRIVATE_CONFIG_FILENAME)
+
+
+def load_private_config(path: Optional[Path] = None) -> dict[str, Any]:
+    """读取只保存在本地、不上传仓库的个人配置；文件不存在时返回空映射。
+
+    模板见 config/private.example.yaml。数据库 ID 等个人信息只写在这里，
+    令牌另存于系统加密存储，两者都不进入 Git 与安装包。
+    """
+
+    source = Path(path) if path is not None else private_config_path()
+    if not source.is_file():
+        return {}
+    return load_yaml_mapping(source)
+
+
+def load_notion_sync_config(path: Optional[Path] = None) -> dict[str, Any]:
+    """读取 private.yaml 中可选的 notion_sync 段；缺失或无效时保持关闭。"""
+
+    payload = load_private_config(path).get("notion_sync")
+    config = deepcopy(DEFAULT_NOTION_SYNC_CONFIG)
+    if not isinstance(payload, dict):
+        return config
+    config["enabled"] = payload.get("enabled") is True
+    database_id = clean_scalar(payload.get("database_id"), max_chars=64) or ""
+    # 接受带连字符的 UUID 或从网址里复制的 32 位十六进制 ID。
+    compact = database_id.replace("-", "")
+    if len(compact) == 32 and all(character in "0123456789abcdefABCDEF" for character in compact):
+        config["database_id"] = compact.lower()
+    config["interval_minutes"] = int(_bounded_number(
+        payload.get("interval_minutes"), float(config["interval_minutes"]), 1.0, 24.0 * 60))
+    for key in ("title_property", "date_property", "done_property"):
+        name = clean_scalar(payload.get(key), max_chars=100)
+        if name:
+            config[key] = name
+    if not config["database_id"]:
+        config["enabled"] = False
     return config

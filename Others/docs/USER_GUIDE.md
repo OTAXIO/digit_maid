@@ -65,6 +65,26 @@ python src/core/run.py
 
 待办保存在系统应用数据目录下的 `todo_items.json`。写入采用临时文件加原子替换，异常中断不会覆盖原文件；损坏或超大文件也会保留，方便手动恢复。
 
+### 同步到 Notion（可选）
+
+待办可以和一个 Notion 数据库双向同步。在 Notion Calendar 里添加这个数据库，就能按日期查看桌宠的待办。默认关闭，不开启时桌宠行为与原来完全相同。
+
+1. **准备数据库**：在 Notion 新建一个数据库，至少包含三个属性：「名称」（标题）、「日期」（日期，可以包含时间）、「完成」（勾选框）。属性名可以在配置里改。
+2. **创建令牌**：打开 notion.so/developers/tokens 新建个人访问令牌，它按你本人的权限访问内容。也可以创建内部集成，再在数据库右上角「连接」中把数据库分享给它。
+3. **保存令牌**：在仓库根目录运行 `python -m src.services.notion_setup`，粘贴令牌（输入不会显示）。令牌只保存在本机：Windows 用当前用户的 DPAPI 加密后存在应用数据目录；其他平台需要先 `pip install keyring`。也可以改用环境变量 `DIGITMAID_NOTION_TOKEN`。令牌不会写进配置文件或仓库。
+4. **填写个人配置**：把 `config/private.example.yaml` 复制为 `config/private.yaml`，在 `notion_sync` 中填入 `database_id`（数据库网址里 `?v=` 之前的 32 位 ID），把 `enabled` 改为 `true`，然后重启桌宠。运行 `python -m src.services.notion_setup --check` 可以检查连接和字段。
+
+> **个人信息只放在 `config/private.yaml`。** 这个文件已写入 `.gitignore`，不会提交到 GitHub，打包时也会被排除；仓库里只有不含个人信息的模板 `config/private.example.yaml`。以后新增的个人设置（数据库 ID、个人路径等）同样写在 `private.yaml`，令牌则只存本机加密存储。
+
+同步规则：
+
+- 默认每 5 分钟同步一次（`interval_minutes`），关闭待办面板后也会立即同步一次。待办面板打开期间不会同步，避免覆盖正在编辑的内容。
+- 桌宠里的新增、完成、删除会同步到 Notion，删除的页面进入 Notion 回收站。Notion 里新增带日期的页面、改日期或勾选完成，也会同步回桌宠。
+- 桌宠用「日期 + 时间 + 正文」识别一条待办。在桌宠里修改正文、时间或日期后，Notion 中会删除旧页面、新建一个页面。
+- 两边同时改了同一条时，以最后修改的一方为准。
+- Notion 中没有日期的页面不参与同步；把已同步页面的日期清空，相当于在桌宠里删除这条待办。
+- 网络失败只提示一次，之后会自动重试，不影响本地使用。同步记录保存在 `notion_sync_state.json`（与 `todo_items.json` 在同一目录），删除它后会按内容重新关联，不会产生重复事项。
+
 ### Codex 状态桥接
 
 默认状态文件为系统应用数据目录下的 `codex_status.json`。也可在启动 Digit Maid 前设置：
@@ -96,6 +116,7 @@ export DIGITMAID_CODEX_STATUS_PATH="/path/to/codex_status.json"
 所有可编辑配置集中在 `config/`：
 
 - `menu.yaml`：定义 APP/TOOL 分类、内置工具动作和跨平台启动路径。
+- `private.yaml`：**个人配置，只在本机，不上传 GitHub、不打包**。放自己电脑上的软件安装路径（`menus` 段，启动时并入 `menu.yaml`，同名启动项优先尝试这里的路径）和 Notion 同步设置。首次使用时把模板 `private.example.yaml` 复制为 `private.yaml` 再修改。打包后的 exe 不含这个文件，需要把 `private.yaml` 放在 exe 所在的文件夹。
 - `maid_animations.yaml`：动作素材、循环方式、下落和待机默认值。
 - `dialog_style.yaml`：菜单模式与可选原始按钮贴图。统一配色在 `src/ui/theme/` 中维护。
 - `todo.yaml`：DDL 桌面保护时间 `n`、弹窗提醒时间 `m` 和稍后提醒分钟数 `p`。
