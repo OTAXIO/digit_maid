@@ -85,6 +85,28 @@ python src/core/run.py
 - Notion 中没有日期的页面不参与同步；把已同步页面的日期清空，相当于在桌宠里删除这条待办。
 - 网络失败只提示一次，之后会自动重试，不影响本地使用。同步记录保存在 `notion_sync_state.json`（与 `todo_items.json` 在同一目录），删除它后会按内容重新关联，不会产生重复事项。
 
+### AI 陪伴（可选）
+
+桌宠可以接入大模型聊天和自主行动，默认使用 DeepSeek。
+
+1. **准备密钥**：在 DeepSeek 开放平台创建 API Key。
+2. **保存密钥**：右键桌宠，`TOOL → AI 陪伴 → 设置密钥`，粘贴后点「保存」。密钥只保存在本机（Windows 用 DPAPI 加密，其他平台用系统钥匙串，需要 `pip install keyring`），也可以用环境变量 `DIGITMAID_LLM_API_KEY` 提供；同一个窗口里的「删除已保存」可以清除。
+3. **聊天**：`TOOL → AI 陪伴 → 聊天`，输入后回车。桌宠会先坐下思考，再逐字说出回复并做出相应动作；点击气泡可以立即显示全文，再点一次关闭。
+4. **主动搭话**：默认平均每 25 分钟一次（有随机浮动），23:30–08:00 安静时段不打扰；桌宠在走动、被拖动、菜单或待办面板打开时也不会开口。
+
+`config/private.yaml` 的 `ai` 段可以调整行为（字段见 `config/private.example.yaml`）：
+
+| 字段 | 作用 | 默认 |
+| --- | --- | --- |
+| `enabled` | 写 `false` 彻底关闭，不发任何请求 | `true`（保存密钥后生效） |
+| `base_url` / `model` | 接口地址与模型名，换服务商只改这两项；远程地址必须是 https | DeepSeek、`deepseek-v4-flash` |
+| `proactive_minutes` | 主动搭话的平均间隔，`0` 表示只在聊天时说话 | 25 |
+| `quiet_hours` | 不主动搭话的时段，可跨零点，留空表示不限制 | `23:30-08:00` |
+| `share_todos` | 是否把待办标题发给模型 | `true` |
+| `persona` | 追加的人设，例如称呼、口癖 | 空 |
+
+隐私说明：每次请求会把当前时间、今天未完成和已过期的待办标题（`share_todos: false` 时不发送）、最近几轮对话发给所配置的模型服务。模型只能选择说什么和做哪个动作，不能操作电脑或修改待办。
+
 ### Codex 状态桥接
 
 默认状态文件为系统应用数据目录下的 `codex_status.json`。也可在启动 Digit Maid 前设置：
@@ -170,16 +192,18 @@ menus:
 
 ### 修改动画
 
-动画素材必须位于仓库的 `resource/` 目录内，动作文件必须为不含路径分隔符的 `.gif` 文件名：
+动作优先使用 `sprite_dir` 下 Spine 渲染的高清精灵图（写动作名，不带扩展名），也可以写 `base_dir` 里的 `.gif` 文件名作为补充。两类素材都必须位于仓库的 `resource/` 目录内；逗号分隔多个素材时每次随机选一个：
 
 ```yaml
+sprite_dir: resource/wisdel/hd
 base_dir: resource/wisdel/皮肤素材/可用素材
 fall_mode: smooth
 idle_mode: default
 
 actions:
-  idle: relax.gif
-  special: special0.gif, special1.gif
+  idle: idle, idle, smile
+  special: special, cheer, angry, shout
+  hide: hide.gif
 
 loops:
   idle: true
@@ -187,6 +211,8 @@ loops:
 ```
 
 用户在界面中修改的下落、待机和缩放设置会通过 `QSettings` 保存，并优先于配置文件默认值。
+
+新增或修改高清动作：编辑 `Others/tools/spine_render/wisdel_build.json`（选择 Spine 动画、表情、帧率和缩放），再运行 `Others/tools/spine_render/render_spine.py render` 重新生成 `resource/wisdel/hd/`。渲染需要本机浏览器和 spine-ts 3.8 运行库（只在本机下载，不提交到仓库），以及 `pip install pillow`。
 
 ## 界面风格与自定义
 

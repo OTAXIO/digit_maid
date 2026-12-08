@@ -22,7 +22,7 @@ services → 操作系统边界           config → 受限 YAML 解析
 | 卡片、输入、按钮样式 | `src/ui/theme/styles.py` | 公共 QSS；没有任务读写逻辑 |
 | 截图／数值输入窗口骨架 | `src/ui/theme/dialogs.py` | 标题、内容区、操作区、屏幕避让 |
 | 角色标记、阴影 | `src/ui/theme/widgets.py` | 复用现有素材，路径由 `resource_path` 定位 |
-| 对话气泡 | `src/ui/dialogue.py` | 跟随位置、长消息滚动、计时器销毁 |
+| 对话气泡 | `src/ui/dialogue.py` | 跟随位置、长消息滚动、计时器销毁；`say()` 逐字显示角色台词 |
 | 环形菜单按钮与交互 | `src/input/circular_menu.py` | 处理点击、动画和历史导航 |
 | 菜单边界几何 | `src/menu/layout.py` | 无 Qt 的固定圆心扇形排版，按屏幕边界调整方向、弧度与缩放 |
 | 每日任务交互 | `src/ui/todo_panel.py` | 列表／编辑切换、保存反馈和日期联动 |
@@ -34,10 +34,16 @@ services → 操作系统边界           config → 受限 YAML 解析
 | 待办持久化 | `src/function/todo_store.py` | 文件容量、原子写入、坏文件保留 |
 | Notion 同步合并规则 | `src/domain/todo_sync.py` | 本地、远端、上次同步记录三方比较；纯计算，不访问网络或文件 |
 | Notion 一轮同步与同步记录 | `src/function/notion_sync.py` | 执行远端写入、持久化 base 与待应用的本地变化 |
-| Notion 接口与令牌 | `src/services/notion_client.py`、`notion_credentials.py`、`notion_setup.py` | REST 请求与限速重试、属性转换、本机加密存令牌、命令行向导 |
+| Notion 接口与令牌 | `src/services/notion_client.py`、`notion_setup.py` | REST 请求与限速重试、属性转换、命令行向导 |
+| 本机凭据 | `src/services/secret_store.py` | Notion 令牌和 AI 密钥统一用 DPAPI／钥匙串保存，每种凭据一个 `SecretSpec` |
+| 大模型请求 | `src/services/llm_client.py` | 官方 anthropic SDK，兼容 Anthropic Messages API 的服务都可用；错误归类为中文原因 |
+| AI 人设与回复解析 | `src/domain/companion.py` | 提示词、情境描述、`{say, action}` 解析与动作白名单、对话记忆、安静时段；纯逻辑 |
+| AI 调度 | `src/ui/companion.py` | 后台线程请求、主动搭话计时、只在桌宠空闲时改动作 |
+| 精灵图播放 | `src/ui/sprite_player.py` | 读取精灵图清单或 GIF，按帧计时；接口与 QMovie 兼容 |
+| 高清素材生成 | `Others/tools/spine_render/` | 本机渲染 Spine 骨骼并打包裁切后的精灵图，不参与运行 |
 | Notion 同步调度 | `src/ui/notion_sync.py` | 定时触发后台线程；待办面板打开时不同步，结果回到 UI 线程再写本地 |
 | 系统应用与截图 | `src/services/` | 配置白名单、参数数组、文件系统边界 |
-| 桌宠行为 | `src/ui/maid_window.py` | 动画、移动、缩放、边缘隐藏与桌面保护 |
+| 桌宠行为 | `src/ui/maid_window.py` | 自绘精灵帧与阴影、脚底锚点、移动、缩放、边缘隐藏与桌面保护 |
 | 统一退出 | `src/ui/shutdown.py` | 草稿保存、停止调度、关闭放行、动画结束与超时兜底 |
 | 交互权限 | `src/ui/menu_controller.py` | 分别控制拖动、下落、待机和打开菜单，不把待办可见性当作全面锁定 |
 
@@ -49,7 +55,7 @@ services → 操作系统边界           config → 受限 YAML 解析
 - 菜单：`menu.yaml` 只放通用安装位置；个人安装路径写在 `private.yaml` 的 `menus` 段，由 `load_menu_config()` 合并（同名启动项个人路径在前，同名分类递归合并）。
 - `config/private.yaml` 已加入 `.gitignore`，三个平台的打包脚本也会跳过它。**不要提交或上传这个文件**，也不要把其中内容复制进其他会提交的配置、文档或测试。
 - 仓库只维护模板 `config/private.example.yaml`：只写字段、默认值和中文说明。新增个人配置项时同步更新模板。
-- 令牌等凭据不写进任何文件，由 `src/services/notion_credentials.py` 存入系统加密存储，也可以用环境变量提供。
+- 令牌、API Key 等凭据不写进任何文件，由 `src/services/secret_store.py` 存入系统加密存储，也可以用环境变量提供。
 
 ## 关键状态约束
 
