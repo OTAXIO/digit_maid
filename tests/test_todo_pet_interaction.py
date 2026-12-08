@@ -93,7 +93,12 @@ class TodoPetInteractionTests(unittest.TestCase):
         grab_offset = QPoint(20, 20)
         self._mouse(QEvent.Type.MouseButtonPress, self.maid.pos() + grab_offset)
         self._mouse(QEvent.Type.MouseMove, top_left + grab_offset)
+        # 松手后切换动作会平移窗口以保持脚底不动，所以记录松手瞬间的脚底位置。
+        self.dropped_feet_x = self.maid._anchor_global().x()
         self._mouse(QEvent.Type.MouseButtonRelease, top_left + grab_offset)
+
+    def assertFeetStayWhereDropped(self):
+        self.assertAlmostEqual(self.maid._anchor_global().x(), self.dropped_feet_x, delta=1)
 
     def _due_items(self, completed=False):
         now = datetime.now()
@@ -106,7 +111,7 @@ class TodoPetInteractionTests(unittest.TestCase):
         original = self.maid.pos()
         self._drag_to(QPoint(350, 100))
         self.assertNotEqual(self.maid.pos(), original)
-        self.assertEqual(self.maid.x(), 350)
+        self.assertFeetStayWhereDropped()
         self.assertTrue(self.maid._is_falling)
         self.assertEqual(self.maid.current_action, "fly")
         self.assertTrue(self.panel.isVisible())
@@ -139,7 +144,7 @@ class TodoPetInteractionTests(unittest.TestCase):
         self.assertTrue(self.panel.isVisible())
         # 保护只限制隐藏，不限制用户继续拖动。
         self._drag_to(QPoint(350, 100))
-        self.assertEqual(self.maid.x(), 350)
+        self.assertFeetStayWhereDropped()
 
     def test_saving_due_task_wakes_hidden_pet_without_popup_or_menu_unlock(self):
         self._drag_to(QPoint(-100, 100))

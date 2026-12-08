@@ -53,6 +53,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     # Keep both the shared-memory lock and main window alive for the app lifetime.
     app._instance_lock = instance_lock
     app._maid_window = MaidWindow()
+    app._maid_window.fade_in()
     app._maid_window.show()
     print("桌宠已启动。右键点击桌宠可查看功能菜单。")
     return app.exec()

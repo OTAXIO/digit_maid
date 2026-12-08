@@ -16,6 +16,8 @@ ALLOWED_FALL_MODES = {"smooth", "direct", "none"}
 ALLOWED_IDLE_MODES = {"default", "sport", "lazy"}
 
 DEFAULT_ANIMATION_CONFIG = {
+    # sprite_dir：Spine 渲染出的高清精灵图（animations.json）；base_dir：GIF 素材目录。
+    "sprite_dir": "resource/wisdel/hd",
     "base_dir": "resource/wisdel/皮肤素材/可用素材",
     "fall_mode": "smooth",
     "idle_mode": "default",
@@ -32,18 +34,18 @@ DEFAULT_TODO_REMINDER_CONFIG = {
 }
 
 
-def _safe_animation_base_dir(raw_value: Any) -> str:
-    value = clean_scalar(raw_value) or DEFAULT_ANIMATION_CONFIG["base_dir"]
+def _safe_animation_base_dir(raw_value: Any, key: str = "base_dir") -> str:
+    value = clean_scalar(raw_value) or DEFAULT_ANIMATION_CONFIG[key]
     relative = Path(value.replace("\\", "/"))
     if relative.is_absolute():
-        return DEFAULT_ANIMATION_CONFIG["base_dir"]
+        return DEFAULT_ANIMATION_CONFIG[key]
 
     resolved = runtime_root().joinpath(relative).resolve()
     resource_root = resource_path().resolve()
     try:
         resolved.relative_to(resource_root)
     except ValueError:
-        return DEFAULT_ANIMATION_CONFIG["base_dir"]
+        return DEFAULT_ANIMATION_CONFIG[key]
     return relative.as_posix()
 
 
@@ -56,7 +58,10 @@ def _clean_animation_files(raw_value: Any) -> Optional[str]:
     for candidate in value.split(","):
         name = candidate.strip()
         path = Path(name)
-        if "/" in name or "\\" in name or path.name != name or path.suffix.casefold() != ".gif":
+        if not name or "/" in name or "\\" in name or path.name != name:
+            continue
+        # 带 .gif 后缀的取 GIF 目录里的文件；不带后缀的是精灵图清单里的动作名。
+        if path.suffix and path.suffix.casefold() != ".gif":
             continue
         valid_names.append(name)
     return ", ".join(valid_names) if valid_names else None
@@ -67,6 +72,7 @@ def load_animation_config(path: Optional[Path] = None) -> dict[str, Any]:
     payload = load_yaml_mapping(Path(source))
     config = deepcopy(DEFAULT_ANIMATION_CONFIG)
     config["base_dir"] = _safe_animation_base_dir(payload.get("base_dir"))
+    config["sprite_dir"] = _safe_animation_base_dir(payload.get("sprite_dir"), "sprite_dir")
 
     fall_mode = str(payload.get("fall_mode", "")).strip().casefold()
     if fall_mode in ALLOWED_FALL_MODES:

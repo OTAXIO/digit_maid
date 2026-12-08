@@ -1,12 +1,12 @@
-import os
-import time
-import random
 import math
-
-from PyQt6.QtWidgets import QWidget, QApplication, QLabel, QVBoxLayout
-from PyQt6.QtCore import Qt, QPoint, QTimer, QSize, QSettings
-from PyQt6.QtGui import QMovie, QTransform
+import random
 import sys
+import time
+from pathlib import Path
+
+from PyQt6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSettings, Qt, QTimer
+from PyQt6.QtGui import QColor, QPainter, QRadialGradient
+from PyQt6.QtWidgets import QApplication, QWidget
 
 from src.config import ConfigError, load_animation_config
 from src.core.numeric import bounded_float, bounded_int
@@ -17,6 +17,7 @@ from src.ui.menu_controller import OptionMenuController
 from src.ui.todo_reminder import TodoReminderManager
 from src.ui.notion_sync import NotionSyncManager
 from src.ui.shutdown import ShutdownController
+from src.ui.sprite_player import SpriteLibrary, SpritePlayer
 
 class MaidWindow(QWidget):
     def __init__(self):
@@ -26,9 +27,13 @@ class MaidWindow(QWidget):
         self.is_macos = sys.platform == "darwin"
         self.always_on_top = self._load_always_on_top_setting()
 
-        # 素材未加载时的初始窗口大小（真实显示大小由 GIF 帧尺寸决定）
+        # 素材未加载时的初始窗口大小（真实显示大小由当前动作画布决定）
         self.default_maid_width = 85
         self.default_maid_height = 85
+        # 脚底中心相对窗口左上角的位置；切换动作/缩放/翻转时保持脚底在屏幕上不动。
+        self._anchor_offset = (self.default_maid_width / 2.0, float(self.default_maid_height))
+        self.current_clip = None
+        self.is_flipped = False
         
         self.initUI()
         self.offset = QPoint()
@@ -42,6 +47,7 @@ class MaidWindow(QWidget):
         self._todo_panel_open = False
         self._is_dragging = False
         self._is_double_click = False
+        self._left_button_down = False
         self._last_context_menu_request_at = 0.0
 
         # 统一管理菜单可见状态与操作权限
@@ -51,28 +57,23 @@ class MaidWindow(QWidget):
         self.dialogue_system = DialogueSystem(self)
         self.maid_actions = MaidActions(self, self.dialogue_system)
 
-        # GIF 显示层
-        self.maid_label = QLabel(self)
-        self.maid_label.setStyleSheet("background: transparent;")
-        self.maid_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.maid_label.setScaledContents(True)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.maid_label)
-
-        # 动作配置
+        # 动作配置与素材库；窗口在 paintEvent 里自己绘制当前帧
         self.anim_cfg = self._load_animation_config()
+        self.sprite_library = self._create_sprite_library()
         self.current_movie = None
         self.current_loop = True
         self.menu_interact_mode = False
-        self._flip_transform = QTransform().scale(-1, 1)
-        self.base_render_scale = 0.5
+        # 默认缩放下每个骨骼单位对应的逻辑像素（角色约 128 像素高）。
+        self.base_unit_px = 0.44
+        # 脚下阴影向下预留的逻辑像素
+        self.shadow_pad_px = 6
+        self.show_shadow = True
+        self._fade_animation = None
         self.user_scale = 1.0
         self.min_user_scale = 0.2
         self.max_user_scale = 5.0
         self.scale_step = 0.1
         self._load_persisted_user_scale()
-        self._source_frame_size = None
         self._custom_scale_adjusting = False
         self._custom_scale_backup = self.user_scale
         self._scale_preview_tip_timer = QTimer(self)
@@ -129,6 +130,7 @@ class MaidWindow(QWidget):
         # 先播放 start 动画（若配置不存在则会在底层 fallback 到 idle 或返回 False）
         if not self.play_action("start", force_loop=False):
             self.play_action("idle")
+        self._place_on_ground_initially()
             
         self._reset_inactivity_timer()
         self.todo_reminder_manager = TodoReminderManager(self)
@@ -374,10 +376,10 @@ class MaidWindow(QWidget):
         maid_width = self.default_maid_width
         maid_height = self.default_maid_height
         
-        # 计算左下角位置 (加上一点边距)
-        x = screen.left() + 100 
-        y = screen.bottom() - maid_height + self._bottom_overlap_px()
-        
+        # 计算左下角位置 (加上一点边距)；有素材后由 _place_on_ground_initially 落到地面
+        x = screen.left() + 100
+        y = screen.bottom() - maid_height
+
         self.setGeometry(x, y, maid_width, maid_height)
         self.setWindowTitle('DigitMaid')
 
@@ -443,18 +445,17 @@ class MaidWindow(QWidget):
         if not gif_file:
             return False
 
-        # 新增：允许在 yaml 里用逗号分隔配置多个动作，并在播放时随机抽取其中一个
-        if isinstance(gif_file, str) and "," in gif_file:
-            candidates = [f.strip() for f in gif_file.split(",") if f.strip()]
-            if not candidates:
-                return False
-            gif_file = random.choice(candidates)
-
-        gif_path = os.path.join(self.root_dir, base_dir_rel, gif_file)
-        if not os.path.exists(gif_path):
-            print(f"动作素材不存在: {gif_path}")
+        # 允许在 yaml 里用逗号分隔配置多个动作，并在播放时随机抽取其中一个
+        candidates = [name.strip() for name in str(gif_file).split(",") if name.strip()]
+        available = [name for name in candidates if self.sprite_library.available(name)]
+        if not available:
+            print(f"动作素材不存在: {action_name} -> {gif_file}")
+            return False
+        clip = self.sprite_library.clip(random.choice(available))
+        if clip is None:
             return False
 
+        anchor = self._anchor_global()
         if self.current_movie is not None:
             try:
                 self.current_movie.frameChanged.disconnect(self._on_frame_changed)
@@ -463,84 +464,156 @@ class MaidWindow(QWidget):
             self.current_movie.stop()
             self.current_movie.deleteLater()
 
-        # 指定 parent 为 self，防止意外的垃圾回收崩溃
-        movie = QMovie(gif_path, parent=self)
-        movie.jumpToFrame(0)
-
-        # 获取 GIF 原始像素，并按 base_render_scale * user_scale 进行缩放显示
-        frame_size = movie.currentImage().size()
-        if not frame_size.isEmpty():
-            self._source_frame_size = QSize(frame_size.width(), frame_size.height())
-            target_width, target_height = self._get_target_maid_size()
-            movie.setScaledSize(QSize(target_width, target_height))
-            self._resize_maid_preserving_bottom_left(target_width, target_height)
-        if force_loop is None:
-            self.current_loop = loop_value
-        else:
-            self.current_loop = force_loop
-
-        # 使用 frameChanged 来手动控制播放结束（特别是带有内部无限循环的GIF）
+        self.current_loop = loop_value if force_loop is None else force_loop
+        # 父对象设为窗口：播放器的帧计时器随窗口销毁
+        movie = SpritePlayer(clip, loop=bool(self.current_loop), parent=self)
         movie.frameChanged.connect(self._on_frame_changed)
-        
+
         self.current_action = action_name
         self.current_movie = movie
+        self.current_clip = clip
         if is_flipped is not None:
-            self.is_flipped = is_flipped
-        else:
-            self.is_flipped = getattr(self, "is_flipped", False)
-        
-        if not self.is_flipped:
-            self.maid_label.setMovie(movie)
-            
+            self.is_flipped = bool(is_flipped)
+        self._apply_clip_geometry(anchor)
         movie.start()
-        
-        if self.is_flipped:
-            # 手动提取第一帧进行翻转并上屏
-            pixmap = movie.currentPixmap()
-            if not pixmap.isNull():
-                self.maid_label.setPixmap(pixmap.transformed(self._flip_transform))
-        
+        self.update()
+
         # 只有在 idle 状态下才允许计时器流动
         if action_name == "idle" and hasattr(self, 'inactivity_timer'):
             self._reset_inactivity_timer()
-            
+
         return True
+
+    def _create_sprite_library(self):
+        root = Path(self.root_dir)
+        cfg = self.anim_cfg or {}
+        sprite_dir = root / cfg.get("sprite_dir", "resource/wisdel/hd")
+        gif_dir = root / cfg.get("base_dir", "resource/wisdel/皮肤素材/可用素材")
+        return SpriteLibrary(sprite_dir, gif_dir, cache_limit=6)
+
 #--------------------------------大小调整--------------------------------
+    def _units_to_px(self):
+        return self.base_unit_px * self.user_scale
+
+    def _clip_layout(self, clip=None):
+        """返回 (帧像素到逻辑像素的倍率, 窗口宽, 窗口高, 脚底 x, 脚底 y)。"""
+        clip = clip or self.current_clip
+        if clip is None:
+            return 1.0, self.default_maid_width, self.default_maid_height, self.default_maid_width / 2.0, float(self.default_maid_height)
+        k = self._units_to_px() / clip.scale
+        width = max(1, int(math.ceil(clip.canvas.width() * k)))
+        anchor_x = clip.anchor.x() * k
+        anchor_y = clip.anchor.y() * k
+        height = max(1, int(math.ceil(max(clip.canvas.height() * k, anchor_y + self.shadow_pad_px))))
+        if self.is_flipped:
+            anchor_x = width - anchor_x
+        return k, width, height, anchor_x, anchor_y
+
     def _get_target_maid_size(self):
-        if self._source_frame_size is not None and not self._source_frame_size.isEmpty():
-            base_width = max(1, int(round(self._source_frame_size.width() * self.base_render_scale)))
-            base_height = max(1, int(round(self._source_frame_size.height() * self.base_render_scale)))
-        else:
-            base_width = self.default_maid_width
-            base_height = self.default_maid_height
+        _, width, height, _, _ = self._clip_layout()
+        return width, height
 
-        target_width = max(1, int(round(base_width * self.user_scale)))
-        target_height = max(1, int(round(base_height * self.user_scale)))
-        return target_width, target_height
+    def _anchor_global(self):
+        """脚底中心在屏幕上的坐标。"""
+        offset_x, offset_y = self._anchor_offset
+        return QPointF(self.x() + offset_x, self.y() + offset_y)
 
-    def _resize_maid_preserving_bottom_left(self, target_width, target_height):
-        current_pos = self.pos()
-        old_height = self.height()
-        screen_geo = self.screen().availableGeometry()
+    def body_center_global(self):
+        """角色身体中心（脚底向上约半个身高），供菜单和气泡定位。"""
+        anchor = self._anchor_global()
+        body_height = 128 * self.user_scale * (self.base_unit_px / 0.44)
+        return QPoint(int(round(anchor.x())), int(round(anchor.y() - body_height * 0.5)))
 
-        new_x = current_pos.x()
-        bottom_y = current_pos.y() + old_height
-        new_y = bottom_y - target_height
-
-        if new_x + target_width > screen_geo.right():
-            new_x = screen_geo.right() - target_width
-        bottom_overlap = self._bottom_overlap_px()
-        if new_y + target_height > screen_geo.bottom() + bottom_overlap:
-            new_y = screen_geo.bottom() + bottom_overlap - target_height
-
-        new_x = max(screen_geo.left(), new_x)
+    def _apply_clip_geometry(self, anchor=None):
+        """按当前动作和缩放调整窗口大小，并让脚底保持在 anchor（默认为当前脚底位置）。"""
+        if anchor is None:
+            anchor = self._anchor_global()
+        _, width, height, anchor_x, anchor_y = self._clip_layout()
+        screen_geo = self._screen_geometry(anchor.toPoint())
+        new_x = int(round(anchor.x() - anchor_x))
+        new_y = int(round(anchor.y() - anchor_y))
+        # 横向允许角色画布超出屏幕，但脚底必须留在屏幕内；纵向脚底不能低于地面。
+        min_x = screen_geo.left() - int(anchor_x) if self._edge_hidden else screen_geo.left()
+        max_x = screen_geo.right() - width + 1
+        if not self._edge_hidden:
+            new_x = max(min_x, min(new_x, max_x))
+        new_y = min(new_y, screen_geo.bottom() - int(round(anchor_y)))
         new_y = max(screen_geo.top(), new_y)
 
-        self.maid_label.setFixedSize(target_width, target_height)
-        if self.layout() is not None:
-            self.layout().activate()
-        self.resize(target_width, target_height)
+        self._anchor_offset = (anchor_x, anchor_y)
+        self.setFixedSize(width, height)
         self.move(new_x, new_y)
+
+    def _resize_maid_preserving_bottom_left(self, target_width, target_height):
+        # 兼容旧调用：尺寸由动作画布决定，这里只需按脚底重新排布。
+        self._apply_clip_geometry()
+
+    def _place_on_ground_initially(self):
+        screen_geo = self._screen_geometry()
+        self.move(self.x(), self._bottom_y_limit())
+        if self.x() + self.width() > screen_geo.right():
+            self.move(screen_geo.right() - self.width() + 1, self.y())
+
+    def _screen_geometry(self, point=None):
+        """point 所在屏幕（默认窗口所在屏幕）的可用区域，支持多显示器。"""
+        screen = QApplication.screenAt(point) if point is not None else None
+        if screen is None:
+            screen = self.screen() or QApplication.primaryScreen()
+        return screen.availableGeometry()
+
+    def fade_in(self, duration_ms=450):
+        """启动时淡入。"""
+        self.setWindowOpacity(0.0)
+        animation = QPropertyAnimation(self, b"windowOpacity", self)
+        animation.setDuration(duration_ms)
+        animation.setStartValue(0.0)
+        animation.setEndValue(1.0)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.start()
+        self._fade_animation = animation
+
+    def paintEvent(self, event):
+        movie = self.current_movie
+        frame = movie.current_frame() if movie is not None else None
+        clip = self.current_clip
+        if frame is None or clip is None:
+            return
+        k, width, _, anchor_x, anchor_y = self._clip_layout()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        if self.show_shadow and self._should_draw_shadow():
+            self._paint_shadow(painter, anchor_x, anchor_y)
+
+        if self.is_flipped:
+            painter.translate(width, 0)
+            painter.scale(-1, 1)
+        target = QRectF(frame.x * k, frame.y * k, frame.image.width() * k, frame.image.height() * k)
+        painter.drawImage(target, frame.image)
+        painter.end()
+
+    def _should_draw_shadow(self):
+        if self._edge_hidden or self._is_falling or self.current_action in ("fly", "sweat", "hide"):
+            return False
+        return self._is_at_bottom_boundary(tolerance=3)
+
+    def _paint_shadow(self, painter, anchor_x, anchor_y):
+        radius_x = 46 * self.user_scale * (self.base_unit_px / 0.44)
+        radius_y = max(3.0, radius_x * 0.16)
+        center = QPointF(anchor_x, anchor_y - radius_y * 0.2)
+        gradient = QRadialGradient(center, radius_x)
+        gradient.setColorAt(0.0, QColor(20, 14, 18, 92))
+        gradient.setColorAt(0.6, QColor(20, 14, 18, 40))
+        gradient.setColorAt(1.0, QColor(20, 14, 18, 0))
+        painter.save()
+        painter.translate(center)
+        painter.scale(1.0, radius_y / radius_x)
+        painter.translate(-center)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(gradient)
+        painter.drawEllipse(center, radius_x, radius_x)
+        painter.restore()
 
     def _clamp_user_scale(self, value):
         return bounded_float(
@@ -759,16 +832,17 @@ class MaidWindow(QWidget):
         if bool(getattr(self, "is_flipped", False)) == expected_flipped:
             return
 
-        self.is_flipped = expected_flipped
-        if self.current_movie is None:
-            return
+        self._set_flipped(expected_flipped)
 
-        if self.is_flipped:
-            pixmap = self.current_movie.currentPixmap()
-            if not pixmap.isNull():
-                self.maid_label.setPixmap(pixmap.transformed(self._flip_transform))
-        else:
-            self.maid_label.setMovie(self.current_movie)
+    def _set_flipped(self, flipped):
+        """切换朝向：画面镜像，同时平移窗口保持脚底不动。"""
+        flipped = bool(flipped)
+        if self.is_flipped == flipped:
+            return
+        anchor = self._anchor_global()
+        self.is_flipped = flipped
+        self._apply_clip_geometry(anchor)
+        self.update()
 
     def _ensure_keyboard_stand_animation(self):
         if self.current_action != "idle":
@@ -871,10 +945,8 @@ class MaidWindow(QWidget):
     def _apply_user_scale_to_current_movie(self):
         if self.current_movie is None:
             return False
-
-        target_width, target_height = self._get_target_maid_size()
-        self.current_movie.setScaledSize(QSize(target_width, target_height))
-        self._resize_maid_preserving_bottom_left(target_width, target_height)
+        self._apply_clip_geometry()
+        self.update()
         return True
 
 #--------------------------------动画帧回调与动作收尾--------------------------------
@@ -883,12 +955,8 @@ class MaidWindow(QWidget):
         if sender_movie is None or sender_movie is not self.current_movie:
             return
             
-        # 如果需要左右翻转，每帧渲染时手动更新 QLabel
-        if getattr(self, "is_flipped", False):
-            pixmap = sender_movie.currentPixmap()
-            if not pixmap.isNull():
-                self.maid_label.setPixmap(pixmap.transformed(self._flip_transform))
-                
+        self.update()
+
         # 检查是否到达最后一帧
         frame_count = sender_movie.frameCount()
         if frame_count <= 0:
@@ -995,35 +1063,21 @@ class MaidWindow(QWidget):
             if new_x < screen_geo.left():
                 new_x = screen_geo.left()
                 self.wander_speed *= -1
-                self.is_flipped = False
-                if self.current_movie:
-                    self.maid_label.setMovie(self.current_movie)
+                self._set_flipped(False)
             elif new_x + self.width() > screen_geo.right():
                 new_x = screen_geo.right() - self.width()
                 self.wander_speed *= -1
-                self.is_flipped = True
-                if self.current_movie:
-                    pixmap = self.current_movie.currentPixmap()
-                    if not pixmap.isNull():
-                        transform = QTransform().scale(-1, 1)
-                        self.maid_label.setPixmap(pixmap.transformed(transform))
+                self._set_flipped(True)
         else:
             # 其他模式：碰到屏幕边缘或超出起点范围则转身。
             if new_x < screen_geo.left() or new_x < start_x - 100:
                 new_x = max(screen_geo.left(), start_x - 100)
                 self.wander_speed *= -1
-                self.is_flipped = False
-                if self.current_movie:
-                    self.maid_label.setMovie(self.current_movie)
+                self._set_flipped(False)
             elif new_x + self.width() > screen_geo.right() or new_x > start_x + 100:
                 new_x = min(screen_geo.right() - self.width(), start_x + 100)
                 self.wander_speed *= -1
-                self.is_flipped = True
-                if self.current_movie:
-                    pixmap = self.current_movie.currentPixmap()
-                    if not pixmap.isNull():
-                        transform = QTransform().scale(-1, 1)
-                        self.maid_label.setPixmap(pixmap.transformed(transform))
+                self._set_flipped(True)
             
         self.move(new_x, self.y())
 
@@ -1083,6 +1137,11 @@ class MaidWindow(QWidget):
 
         self._inactivity_deadline = None
 
+        # 按住鼠标（准备拖拽）期间不推进待机状态，稍后再看
+        if getattr(self, "_left_button_down", False) or self._is_dragging:
+            self._start_inactivity_timer(5000)
+            return
+
         # 菜单打开期间不进入 idle/sit/sleep 状态机，保持 interact
         if self._is_menu_ui_active():
             self._stop_inactivity_timer(reset_stage=True)
@@ -1115,13 +1174,11 @@ class MaidWindow(QWidget):
 
         if self.inactivity_stage == 1:
             self.wander_timer.stop()
-            self.move(self.x(), self.y() + 30)
             self.play_action("sit")
             self.inactivity_stage = 2
             self._start_inactivity_timer(15000)
             return
 
-        self.move(self.x() - 10, self.y() + 20)
         self.play_action("sleep")
         self.inactivity_stage = 0
         self._start_inactivity_timer(45000)
@@ -1138,7 +1195,6 @@ class MaidWindow(QWidget):
 
         if random.random() < 0.25:
             self.wander_timer.stop()
-            self.move(self.x(), self.y() + 30)
             self.play_action("sit")
             self.inactivity_stage = 0
         else:
@@ -1154,20 +1210,19 @@ class MaidWindow(QWidget):
         # 懒惰模式固定两段：先坐下，再睡眠；睡眠后不再循环。
         if self.inactivity_stage != 2:
             self.wander_timer.stop()
-            self.move(self.x(), self.y() + 30)
             self.play_action("sit")
             self.inactivity_stage = 2
             self._start_inactivity_timer(15000)
             return
 
-        self.move(self.x() - 10, self.y() + 20)
         self.play_action("sleep")
         self._stop_inactivity_timer(reset_stage=False)
 
 #--------------------------------下落与边界判定--------------------------------
     def _bottom_y_limit(self):
-        screen_geo = self.screen().availableGeometry()
-        return screen_geo.bottom() - self.height() + self._bottom_overlap_px()
+        # 脚底正好落在可用区域底边（任务栏上沿）时窗口的 y。
+        screen_geo = self._screen_geometry(self._anchor_global().toPoint())
+        return screen_geo.bottom() - int(round(self._anchor_offset[1]))
 
     def _is_at_bottom_boundary(self, y=None, tolerance=1):
         if y is None:
@@ -1193,8 +1248,8 @@ class MaidWindow(QWidget):
         return self._get_fall_mode() == "none"
 
     def _bottom_overlap_px(self):
-        # macOS 的 availableGeometry 已排除 Dock 区域，不再额外向下偏移。
-        return 0 if self.is_macos else 10
+        # 窗口在脚底以下的部分（阴影和画布留白）允许压在任务栏上。
+        return max(0, self.height() - int(round(self._anchor_offset[1])))
 
     def _request_context_menu(self, global_pos, source="mouse"):
         if source == "context":
@@ -1209,8 +1264,8 @@ class MaidWindow(QWidget):
         if not self.maid_actions.can_open_menu():
             return False
 
-        # 容忍 GIF 帧尺寸切换带来的轻微 y 抖动，避免贴底边视觉上到位却偶发判定失败。
-        if not self._is_at_bottom_boundary(tolerance=14) and not self._allow_air_interaction():
+        # 容忍少量像素误差，避免贴底边视觉上到位却偶发判定失败。
+        if not self._is_at_bottom_boundary(tolerance=6) and not self._allow_air_interaction():
             return False
 
         self.dialogue_system.hide_dialogue()
@@ -1394,12 +1449,14 @@ class MaidWindow(QWidget):
 
             self.offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
             self._is_dragging = False
+            self._left_button_down = True
             if self._is_falling:
                 self._stop_fall()
-                
-            # 按下的瞬间暂停计时防挂机
-            if self.current_action == "idle":
-                self._stop_inactivity_timer()
+
+            # 按下即暂停散步和待机计时：否则散步计时器会和拖拽抢窗口位置，
+            # 待机计时也可能在拖拽途中切到坐下/睡觉。
+            self.wander_timer.stop()
+            self._stop_inactivity_timer()
               
         elif event.button() == Qt.MouseButton.RightButton:
             self._request_context_menu(event.globalPosition().toPoint(), source="mouse")
@@ -1483,13 +1540,13 @@ class MaidWindow(QWidget):
             if time.time() - getattr(self, '_last_double_click_time', 0) > 0.5:
                 self._is_dragging = True
                 
-                # 计算拖拽位置
-                new_pos = event.globalPosition().toPoint() - self.offset
-                screen_geo = self.screen().availableGeometry()
-                
-                # 限制在屏幕范围内
-                new_x = max(screen_geo.left(), min(new_pos.x(), screen_geo.right() - self.width()))
-                new_y = max(screen_geo.top(), min(new_pos.y(), screen_geo.bottom() - self.height() + self._bottom_overlap_px()))
+                # 计算拖拽位置；按光标所在屏幕限制范围，多显示器之间可以拖过去
+                cursor = event.globalPosition().toPoint()
+                new_pos = cursor - self.offset
+                screen_geo = self._screen_geometry(cursor)
+                anchor_y = int(round(self._anchor_offset[1]))
+                new_x = max(screen_geo.left(), min(new_pos.x(), screen_geo.right() - self.width() + 1))
+                new_y = max(screen_geo.top(), min(new_pos.y(), screen_geo.bottom() - anchor_y))
                 
                 # 判断水平移动方向，如果向左移动则翻转
                 is_moving_left = new_x < self.pos().x()
@@ -1522,6 +1579,7 @@ class MaidWindow(QWidget):
             return
 
         if event.button() == Qt.MouseButton.LeftButton:
+            self._left_button_down = False
             # 如果刚刚发生的是双击，这只是双击的鼠标松开事件，直接放行，不做任何打断
             if getattr(self, '_is_double_click', False):
                 self._is_double_click = False
@@ -1544,7 +1602,9 @@ class MaidWindow(QWidget):
                 # 单击松手时如果不在底边，也执行缓慢降落
                 if not self._is_at_bottom_boundary():
                     self._start_fall_to_bottom()
-                # 只是单击且没有拖动，恢复计时器（如果是从 idle 点下去的）
+                # 单击散步/坐下/睡觉中的桌宠会把她叫醒回到待机；待机时单击只是重新计时
+                elif self.current_action in ("move", "sit", "sleep") and not self._is_menu_ui_active():
+                    self.play_action("idle")
                 elif self.current_action == "idle" and hasattr(self, 'inactivity_timer'):
                     self._reset_inactivity_timer()
 

@@ -310,26 +310,13 @@ class MaidActions:
         return ok
 
     def _get_circular_menu_center_point(self):
-        current_center = self.parent.mapToGlobal(self.parent.rect().center())
-        bottom_y = self.parent.y() + self.parent.height()
-
-        source_size = getattr(self.parent, "_source_frame_size", None)
-        base_render_scale = bounded_float(
-            getattr(self.parent, "base_render_scale", 0.5),
-            default=0.5,
-            minimum=0.05,
-            maximum=5.0,
-        )
-        if source_size is not None and hasattr(source_size, "isEmpty") and not source_size.isEmpty():
-            base_height = max(1, int(round(source_size.height() * base_render_scale)))
+        # 圆心放在角色身体中心：窗口画布随动作变化，直接取窗口中心会让菜单忽高忽低。
+        body_center = getattr(self.parent, "body_center_global", None)
+        if callable(body_center):
+            current_center = body_center()
         else:
-            base_height = max(1, int(getattr(self.parent, "default_maid_height", self.parent.height())))
-
-        # 允许缩小时圆心随尺寸下移，但最低只到 0.4 倍对应的位置
-        min_scale_for_center = 0.4
-        min_center_y = int(round(bottom_y - (base_height * min_scale_for_center) / 2.0))
-        center_y = min(current_center.y(), min_center_y)
-        center_y -= self.MENU_VERTICAL_OFFSET_PX
+            current_center = self.parent.mapToGlobal(self.parent.rect().center())
+        center_y = current_center.y() - self.MENU_VERTICAL_OFFSET_PX
 
         screen = QApplication.screenAt(current_center)
         if screen is None:
