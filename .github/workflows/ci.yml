@@ -47,6 +47,8 @@ jobs:
       - name: Compile and test
         env:
           QT_QPA_PLATFORM: offscreen
+          # Windows 运行器默认 cp1252，打印中文日志会抛 UnicodeEncodeError。
+          PYTHONIOENCODING: utf-8
         run: |
           python -m compileall -q src tests
           python -m unittest discover -s tests -v
