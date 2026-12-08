@@ -15,6 +15,7 @@ from src.ui.dialogue import DialogueSystem
 from src.ui.action import MaidActions
 from src.ui.menu_controller import OptionMenuController
 from src.ui.todo_reminder import TodoReminderManager
+from src.ui.companion import CompanionManager
 from src.ui.notion_sync import NotionSyncManager
 from src.ui.shutdown import ShutdownController
 from src.ui.sprite_player import SpriteLibrary, SpritePlayer
@@ -135,6 +136,7 @@ class MaidWindow(QWidget):
         self._reset_inactivity_timer()
         self.todo_reminder_manager = TodoReminderManager(self)
         self.notion_sync_manager = NotionSyncManager(self)
+        self.companion = CompanionManager(self)
 
 #--------------------------------窗口层级与菜单状态----------------------------------------
     def _keep_on_top(self):
@@ -1425,6 +1427,9 @@ class MaidWindow(QWidget):
 
 #--------------------------------鼠标交互事件--------------------------------
     def mousePressEvent(self, event):
+        companion = getattr(self, "companion", None)
+        if companion is not None:
+            companion.note_interaction()
         if self._edge_hidden:
             if event.button() == Qt.MouseButton.LeftButton:
                 self._wake_from_edge_hidden_mode()

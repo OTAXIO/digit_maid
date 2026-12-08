@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Iterator, Optional
 
 
-BUILTIN_TOOL_ACTIONS = frozenset({"screenshot", "keyboard_control", "codex_status"})
+BUILTIN_TOOL_ACTIONS = frozenset({"screenshot", "keyboard_control", "codex_status", "ai_chat", "ai_key"})
 
 
 @dataclass(frozen=True)

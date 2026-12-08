@@ -22,6 +22,26 @@ notion_sync:
   date_property: 日期
   done_property: 完成
 
+# AI 陪伴（可选）：桌宠会聊天、偶尔主动搭话，并按语气做动作。
+# 密钥不要写在这里：右键菜单 TOOL → AI 陪伴 → 设置密钥，加密保存在本机；
+# 也可以用环境变量 DIGITMAID_LLM_API_KEY 提供。
+# 使用官方 anthropic SDK，任何兼容 Anthropic Messages API 的服务都可用，换服务商只改 base_url 和 model。
+ai:
+  # 保存密钥后默认开启；写 false 彻底关闭（不发任何请求）
+  enabled: true
+  base_url: https://api.deepseek.com/anthropic
+  model: deepseek-v4-flash
+  # 单次回复的最大 token 数，64–4000
+  max_tokens: 400
+  # 主动搭话的平均间隔（分钟），0 表示只在聊天时说话
+  proactive_minutes: 25
+  # 这段时间内不主动搭话，可跨零点；留空表示不限制
+  quiet_hours: "23:30-08:00"
+  # 是否把待办标题发给模型（用于提醒和闲聊）
+  share_todos: true
+  # 追加的人设，例如称呼、口癖；可以多行
+  persona: ""
+
 # 个人菜单（可选）：与 config/menu.yaml 的 menus 结构相同，启动时合并。
 # 同名启动项会把这里的路径排在前面优先尝试；也可以新增自己的分类和启动项。
 # 示例（去掉行首的 # 后按自己的安装位置修改）：

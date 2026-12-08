@@ -12,6 +12,7 @@ from src.menu.qt_builder import populate_qmenu
 from src.services import app_launcher as open_app
 from src.services import screenshot as screen_shot
 from src.input import choice_dialog
+from src.input.text_input import get_secret_input, get_text_input
 from src.ui.theme import P, load_dialog_theme
 from src.ui.theme.styles import list_menu_style
 from src.input.circular_menu import CircularMenuWidget
@@ -241,6 +242,44 @@ class MaidActions:
         self.dialogue.show_message(title, content, duration_ms=self.CODEX_STATUS_DURATION_MS)
         return True
 
+    def _companion(self):
+        return getattr(self.parent, "companion", None)
+
+    def open_ai_chat(self):
+        companion = self._companion()
+        if companion is None or not companion.available:
+            status = companion.status if companion is not None else "未初始化"
+            self.dialogue.show_message("AI 陪伴", f"暂时不能聊天：{status}。请先在 TOOL → AI 陪伴 → 设置密钥。",
+                                       duration_ms=5000)
+            return False
+        if companion.is_busy:
+            self.dialogue.show_message("AI 陪伴", "本小姐还在想上一句呢，等一下。")
+            return False
+        text = get_text_input(self.parent, "和维维美聊天", "想说什么？回车发送。")
+        if not text:
+            return False
+        return companion.ask(text)
+
+    def configure_ai_key(self):
+        companion = self._companion()
+        if companion is None:
+            return False
+        result = get_secret_input(
+            self.parent,
+            "设置 AI 密钥",
+            f"当前状态：{companion.status}。密钥只加密保存在本机，不写入任何配置文件；"
+            "接口地址和模型在 config/private.yaml 的 ai 段修改。",
+        )
+        if result is None:
+            return False
+        if result == "":
+            companion.clear_api_key()
+            self.dialogue.show_message("AI 陪伴", "已删除本机保存的密钥。")
+            return True
+        ok, message = companion.set_api_key(result)
+        self.dialogue.show_message("AI 陪伴", message, duration_ms=5000)
+        return ok
+
     def _is_always_on_top_enabled(self):
         if hasattr(self.parent, "is_always_on_top_enabled"):
             return self.parent.is_always_on_top_enabled()
@@ -371,6 +410,8 @@ class MaidActions:
             "screenshot": self.do_screenshot,
             "keyboard_control": self.start_keyboard_control,
             "codex_status": self.show_codex_status,
+            "ai_chat": self.open_ai_chat,
+            "ai_key": self.configure_ai_key,
         }
 
     def _circular_tool_handlers(self):
@@ -391,6 +432,8 @@ class MaidActions:
             ],
             "keyboard_control": self.start_keyboard_control,
             "codex_status": self.show_codex_status,
+            "ai_chat": self.open_ai_chat,
+            "ai_key": self.configure_ai_key,
         }
 
     def can_open_menu(self):
