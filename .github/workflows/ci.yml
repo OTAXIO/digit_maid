@@ -51,4 +51,4 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: |
           python -m compileall -q src tests
-          python -m unittest discover -s tests -v
+          python -X faulthandler -m unittest discover -s tests -v
