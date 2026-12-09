@@ -1,14 +1,17 @@
 import os
+import tempfile
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QObject, Qt, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QSettings, Qt, pyqtSignal
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from src.domain.companion import CompanionReply
-from src.ui.chat_bar import MAX_INPUT_CHARS, ChatBar
+from src.ui.chat_bar import MAX_INPUT_CHARS, POSITION_KEY, SHADOW_MARGIN, ChatBar
+from src.ui.theme import chat_theme
 
 
 class _FakeCompanion(QObject):
@@ -40,9 +43,19 @@ class ChatBarTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def make(self, **kwargs):
+    def setUp(self):
+        # 位置和配色写进临时 ini，不碰本机真实设置。
+        folder = tempfile.mkdtemp()
+        self.settings = QSettings(os.path.join(folder, "t.ini"), QSettings.Format.IniFormat)
+        patcher = patch.object(chat_theme, "_settings", lambda: self.settings)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        chat_theme._current = None
+        self.addCleanup(setattr, chat_theme, "_current", None)
+
+    def make(self, anchor=None, **kwargs):
         companion = _FakeCompanion(**kwargs)
-        bar = ChatBar(companion)
+        bar = ChatBar(companion, anchor_widget=anchor, settings=self.settings)
         self.addCleanup(bar.deleteLater)
         bar.open()
         return companion, bar
@@ -106,6 +119,78 @@ class ChatBarTests(unittest.TestCase):
         _, bar = self.make()
         area = bar.screen().availableGeometry()
         self.assertLessEqual(abs(bar.geometry().center().x() - area.center().x()), 2)
+
+    def blank_spot(self, bar):
+        # 卡片右下角提示文字下方的空白：不在任何子控件上
+        return QPoint(SHADOW_MARGIN + 8, bar.height() - SHADOW_MARGIN - 4)
+
+    def test_drag_blank_area_moves_and_is_remembered(self):
+        _, bar = self.make()
+        start = bar.pos()
+        spot = self.blank_spot(bar)
+        self.assertIs(bar.childAt(spot), None)
+        QTest.mousePress(bar, Qt.MouseButton.LeftButton, pos=spot)
+        QTest.mouseMove(bar, spot + QPoint(-120, -80))
+        QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, pos=spot + QPoint(-120, -80))
+        moved = bar.pos()
+        self.assertNotEqual(moved, start)
+        self.assertIsNotNone(self.settings.value(POSITION_KEY))
+        bar.close()
+        _, again = self.make()  # 重新打开回到拖动后的位置
+        self.assertEqual(again.pos(), moved)
+        QTest.mouseDClick(again, Qt.MouseButton.LeftButton, pos=self.blank_spot(again))
+        self.assertEqual(again.pos(), start)
+        self.assertIsNone(self.settings.value(POSITION_KEY))
+
+    def test_typing_area_does_not_start_drag(self):
+        _, bar = self.make()
+        start = bar.pos()
+        QTest.mousePress(bar.input.viewport(), Qt.MouseButton.LeftButton)
+        QTest.mouseMove(bar.input.viewport(), QPoint(60, 5))
+        QTest.mouseRelease(bar.input.viewport(), Qt.MouseButton.LeftButton)
+        self.assertEqual(bar.pos(), start)
+
+    def test_theme_toggle_recolors_bar_and_current_bubble_and_persists(self):
+        recolored = []
+
+        class _Bubble:
+            def apply_theme(self):
+                recolored.append(chat_theme.current_theme_name())
+
+        class _Anchor(QObject):
+            def frameGeometry(self):
+                return QApplication.primaryScreen().availableGeometry()
+
+        anchor = _Anchor()
+        anchor.dialogue_system = type("D", (), {"current_bubble": _Bubble()})()
+        companion, bar = self.make(anchor=anchor)
+        self.assertEqual(bar.colors.name, "dark")
+        dark_text = bar.input.styleSheet()
+        bar.theme_button.click()
+        self.assertEqual(bar.colors.name, "light")
+        self.assertNotEqual(bar.input.styleSheet(), dark_text)
+        self.assertEqual(recolored, ["light"])
+        self.assertEqual(self.settings.value(chat_theme.SETTINGS_KEY), "light")
+        companion.reply_presented.emit(CompanionReply("浅色也好看吧", None), True)
+        self.assertIn(chat_theme.THEMES["light"].text, bar.transcript.text())
+        chat_theme._current = None  # 模拟重启：从设置里读回
+        self.assertEqual(chat_theme.current_theme_name(), "light")
+
+    def test_bubble_follows_theme(self):
+        from PyQt6.QtWidgets import QWidget
+
+        from src.ui.dialogue import SpeechBubble
+
+        target = QWidget()
+        target.resize(120, 120)
+        target.show()
+        self.addCleanup(target.deleteLater)
+        bubble = SpeechBubble("提醒", target, 3000, muted=True)
+        self.addCleanup(bubble.close)
+        self.assertIn(chat_theme.THEMES["dark"].secondary, bubble.label.styleSheet())
+        chat_theme.set_theme("light")
+        bubble.apply_theme()
+        self.assertIn(chat_theme.THEMES["light"].secondary, bubble.label.styleSheet())
 
 
 if __name__ == "__main__":
