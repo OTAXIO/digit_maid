@@ -85,6 +85,30 @@ python src/core/run.py
 - Notion 中没有日期的页面不参与同步；把已同步页面的日期清空，相当于在桌宠里删除这条待办。
 - 网络失败只提示一次，之后会自动重试，不影响本地使用。同步记录保存在 `notion_sync_state.json`（与 `todo_items.json` 在同一目录），删除它后会按内容重新关联，不会产生重复事项。
 
+### AI 对话（可选）
+
+桌宠可以接入大模型聊天和自主行动，默认使用 DeepSeek。
+
+1. **准备密钥**：在 DeepSeek 开放平台创建 API Key。
+2. **保存密钥**：右键桌宠，`设置 → AI 设置 → 设置密钥`，粘贴后点「保存」。密钥只保存在本机（Windows 用 DPAPI 加密，其他平台用系统钥匙串，需要 `pip install keyring`），也可以用环境变量 `DIGITMAID_LLM_API_KEY` 提供；同一个窗口里的「删除已保存」可以清除。
+3. **对话模式**：点菜单最前面的「对话」，屏幕中央会出现长条输入框。Enter 发送、Shift+Enter 换行、Esc 或 × 退出；桌宠先托腮思考，再在头顶气泡里逐字说出回复并做动作，输入框上方保留最近几轮记录。按住卡片空白处可以拖动，位置会记住，双击空白处回到屏幕中央；右上角的太阳／月亮按钮一键切换深色和浅色，头顶气泡同步换色。点击气泡可以立即显示全文，再点一次关闭。对话模式打开期间她不会自己行动。你让她「去左边」「去旁边」「过来」「回中间」时，她会真的走到那个位置再停下。
+4. **自主行动**：平均每 12 分钟（有随机浮动）由模型结合时间、待办和你多久没理她，决定散步、坐下、打瞌睡或做个表情，大多数时候不说话；自主开口至少间隔 45 分钟，回答你的话不受限制。23:30–08:00 安静时段、桌宠被拖动或菜单、待办面板打开时不行动。`设置 → AI 设置` 里可以随时关闭或重新开启，也能查看连接状态。
+5. **角色设定**：性格、说话方式和行为习惯写在 `config/agent.md`，可以直接修改；打包版在 exe 旁边放一份 `agent.md` 即可覆盖内置设定。输出格式和动作清单由程序追加，改设定不会影响解析。
+
+`config/private.yaml` 的 `ai` 段可以调整行为（字段见 `config/private.example.yaml`）：
+
+| 字段 | 作用 | 默认 |
+| --- | --- | --- |
+| `enabled` | 写 `false` 彻底关闭，不发任何请求 | `true`（保存密钥后生效） |
+| `base_url` / `model` | 接口地址与模型名，换服务商只改这两项；远程地址必须是 https | DeepSeek、`deepseek-v4-flash` |
+| `proactive_minutes` | 自主行动的平均间隔，`0` 表示关闭自主行动 | 12 |
+| `speak_cooldown_minutes` | 自主开口的最短间隔，期间只做动作；`0` 表示不限制 | 45 |
+| `quiet_hours` | 不自主行动的时段，可跨零点，留空表示不限制 | `23:30-08:00` |
+| `share_todos` | 是否把待办标题发给模型 | `true` |
+| `persona` | 追加在 `agent.md` 之后的个人设定，例如称呼、口癖 | 空 |
+
+隐私说明：每次请求会把当前时间、今天未完成和已过期的待办标题（`share_todos: false` 时不发送）、最近几轮对话发给所配置的模型服务。模型只能选择说什么和做哪个动作，不能操作电脑或修改待办。
+
 ### Codex 状态桥接
 
 默认状态文件为系统应用数据目录下的 `codex_status.json`。也可在启动 Digit Maid 前设置：
@@ -170,16 +194,18 @@ menus:
 
 ### 修改动画
 
-动画素材必须位于仓库的 `resource/` 目录内，动作文件必须为不含路径分隔符的 `.gif` 文件名：
+动作优先使用 `sprite_dir` 下 Spine 渲染的高清精灵图（写动作名，不带扩展名），也可以写 `base_dir` 里的 `.gif` 文件名作为补充。两类素材都必须位于仓库的 `resource/` 目录内；逗号分隔多个素材时每次随机选一个：
 
 ```yaml
+sprite_dir: resource/wisdel/hd
 base_dir: resource/wisdel/皮肤素材/可用素材
 fall_mode: smooth
 idle_mode: default
 
 actions:
-  idle: relax.gif
-  special: special0.gif, special1.gif
+  idle: idle, idle, smile
+  special: special, cheer, angry, shout
+  hide: hide.gif
 
 loops:
   idle: true
@@ -187,6 +213,8 @@ loops:
 ```
 
 用户在界面中修改的下落、待机和缩放设置会通过 `QSettings` 保存，并优先于配置文件默认值。
+
+新增或修改高清动作：编辑 `Others/tools/spine_render/wisdel_build.json`（选择 Spine 动画、表情、帧率和缩放），再运行 `Others/tools/spine_render/render_spine.py render` 重新生成 `resource/wisdel/hd/`。渲染需要本机浏览器和 spine-ts 3.8 运行库（只在本机下载，不提交到仓库），以及 `pip install pillow`。
 
 ## 界面风格与自定义
 

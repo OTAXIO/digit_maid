@@ -6,14 +6,20 @@
 
 ## 开始使用
 
-需要 Python 3.9+ 和桌面图形环境。在仓库根目录运行：
+需要 Python 3.11+ 和桌面图形环境。在仓库根目录运行：
 
 ```bash
 python -m pip install -r requirements.txt
 python -m src
 ```
 
-右键桌宠打开菜单：APP 启动应用，TOOL 提供截图和键盘控制，「待办」管理每日计划，「设置」调整缩放和行为。程序通过共享内存锁保持单实例。
+右键桌宠打开菜单：「对话」打开屏幕中央的输入条和她聊天，APP 启动应用，TOOL 提供截图和键盘控制，「待办」管理每日计划，「设置」调整缩放、行为和 AI。程序通过共享内存锁保持单实例。
+
+桌宠动作由 Spine 骨骼重新渲染成高清精灵图（`resource/wisdel/hd/`），在高分屏上也保持清晰，脚下带柔和阴影，换动作、缩放和转身时脚底位置不变。
+
+## AI 对话（可选）
+
+在 `设置 → AI 设置 → 设置密钥` 填入 DeepSeek 的 API Key 后，点菜单里的「对话」就能和她聊天；她也会自己散步、坐下、打瞌睡，偶尔结合时间和待办说一句（开口有冷却，不会话多）。角色的言行习惯写在 `config/agent.md`，可以直接修改。通过官方 `anthropic` SDK 调用 Anthropic 兼容接口，换成其他服务商只需改 `config/private.yaml` 的 `ai.base_url` 和 `ai.model`。密钥只加密保存在本机，详见[使用手册](Others/docs/USER_GUIDE.md#ai-对话可选)。
 
 - [完整中文使用手册](Others/docs/USER_GUIDE.md)：安装、操作、配置、备份与故障排查。
 - [安装包下载指南](Others/docs/DOWNLOAD_GUIDE.md)：Windows、macOS 和 Linux 的安装方式。
@@ -31,13 +37,13 @@ python -m src
 
 ```text
 config/              可编辑 YAML 配置
-resource/            桌宠运行时动画和图片
+resource/            桌宠运行时动画和图片（hd/ 为 Spine 渲染的高清精灵图）
 src/
   core/              启动、路径、数值边界、JSON 原子存储
   config/            受限 YAML 解析与结构校验
-  domain/            待办规范化、排序与 DDL 时间窗口
+  domain/            待办规范化、排序、DDL 时间窗口、同步合并与 AI 人设
   menu/              菜单模型、构建器、屏幕边界排版
-  services/          应用启动与截图系统服务
+  services/          应用启动、截图、Notion、大模型请求与本机凭据
   function/          待办存储、自启动、Codex 状态及兼容入口
   input/             输入对话框与菜单交互
   ui/                桌宠、对话、待办与提醒
@@ -45,13 +51,16 @@ src/
 Others/
   docs/              手册与界面实拍
   packaging/         Windows / macOS / Linux 打包与适配
-  tools/             文档用界面预览工具
+  tools/             界面预览与 Spine 高清素材渲染工具
 tests/               业务、持久化、布局与交互回归
 ```
 
 ## 开发验证
 
+分支、提交规范和 pre-commit 配置见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 ```bash
+ruff check .
 python -m unittest discover -s tests -v
 python -m compileall -q src tests Others/tools
 python Others/tools/preview_ui.py

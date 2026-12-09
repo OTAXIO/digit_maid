@@ -22,7 +22,8 @@ def load_yaml_mapping(path: Path) -> dict[str, Any]:
             raw_payload = handle.read(MAX_CONFIG_BYTES + 1)
         if len(raw_payload) > MAX_CONFIG_BYTES:
             raise ConfigError(f"配置文件过大: {path}（限制 {MAX_CONFIG_BYTES} bytes）")
-        text = raw_payload.decode("utf-8")
+        # 记事本和 PowerShell 5.1 常写出带 BOM 的 UTF-8；不去掉 BOM，第一个键会带上 U+FEFF 而被静默忽略。
+        text = raw_payload.decode("utf-8-sig")
         payload = load_restricted_mapping(text)
     except ConfigError:
         raise

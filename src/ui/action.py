@@ -12,10 +12,12 @@ from src.menu.qt_builder import populate_qmenu
 from src.services import app_launcher as open_app
 from src.services import screenshot as screen_shot
 from src.input import choice_dialog
+from src.input.text_input import get_secret_input
 from src.ui.theme import P, load_dialog_theme
 from src.ui.theme.styles import list_menu_style
 from src.input.circular_menu import CircularMenuWidget
 from .menu_controller import OptionMenuController
+from .chat_bar import ChatBar
 from .todo_panel import TodoPanel
 
 class MaidActions:
@@ -241,6 +243,77 @@ class MaidActions:
         self.dialogue.show_message(title, content, duration_ms=self.CODEX_STATUS_DURATION_MS)
         return True
 
+    def _companion(self):
+        return getattr(self.parent, "companion", None)
+
+    def open_ai_chat(self):
+        """打开对话模式：屏幕中央的输入条，回答由桌宠头顶的气泡说出。"""
+        companion = self._companion()
+        if companion is None:
+            self.dialogue.show_message("对话", "AI 对话没有初始化。", duration_ms=4000)
+            return False
+        if not companion.available and companion.config.get("enabled") and companion.status == "未设置密钥":
+            # 第一次使用：先引导填写密钥，填好后直接进入对话。
+            self.configure_ai_key()
+        bar = getattr(self, "chat_bar", None)
+        if bar is None:
+            bar = self.chat_bar = ChatBar(companion, anchor_widget=self.parent)
+        bar.open()
+        return True
+
+    def close_ai_chat(self):
+        bar = getattr(self, "chat_bar", None)
+        if bar is not None and bar.isVisible():
+            bar.close()
+
+    def toggle_ai_autonomy(self):
+        companion = self._companion()
+        if companion is None:
+            return False
+        enabled = not companion.autonomy
+        companion.set_autonomy(enabled)
+        settings = QSettings("DigitMaid", "DigitMaid")
+        settings.setValue("ai/autonomy", "true" if enabled else "false")
+        settings.sync()
+        self.dialogue.show_message(
+            "AI 设置", "已开启自主行动：她会自己走动、坐下，偶尔说一句。" if enabled else "已关闭自主行动：只在你说话时回应。",
+            duration_ms=3500)
+        return True
+
+    def show_ai_status(self):
+        companion = self._companion()
+        if companion is None:
+            return False
+        config = companion.config
+        autonomy = "开启" if companion.autonomy else "关闭"
+        self.dialogue.show_message(
+            "AI 状态",
+            f"{companion.status}\n接口：{config.get('base_url', '')}\n自主行动：{autonomy}，"
+            f"约每 {config.get('proactive_minutes', 0)} 分钟一次；"
+            f"自主开口至少间隔 {config.get('speak_cooldown_minutes', 0)} 分钟。",
+            duration_ms=7000)
+        return True
+
+    def configure_ai_key(self):
+        companion = self._companion()
+        if companion is None:
+            return False
+        result = get_secret_input(
+            self.parent,
+            "设置 AI 密钥",
+            f"当前状态：{companion.status}。密钥只加密保存在本机，不写入任何配置文件；"
+            "接口地址和模型在 config/private.yaml 的 ai 段修改。",
+        )
+        if result is None:
+            return False
+        if result == "":
+            companion.clear_api_key()
+            self.dialogue.show_message("AI 陪伴", "已删除本机保存的密钥。")
+            return True
+        ok, message = companion.set_api_key(result)
+        self.dialogue.show_message("AI 陪伴", message, duration_ms=5000)
+        return ok
+
     def _is_always_on_top_enabled(self):
         if hasattr(self.parent, "is_always_on_top_enabled"):
             return self.parent.is_always_on_top_enabled()
@@ -310,26 +383,13 @@ class MaidActions:
         return ok
 
     def _get_circular_menu_center_point(self):
-        current_center = self.parent.mapToGlobal(self.parent.rect().center())
-        bottom_y = self.parent.y() + self.parent.height()
-
-        source_size = getattr(self.parent, "_source_frame_size", None)
-        base_render_scale = bounded_float(
-            getattr(self.parent, "base_render_scale", 0.5),
-            default=0.5,
-            minimum=0.05,
-            maximum=5.0,
-        )
-        if source_size is not None and hasattr(source_size, "isEmpty") and not source_size.isEmpty():
-            base_height = max(1, int(round(source_size.height() * base_render_scale)))
+        # 圆心放在角色身体中心：窗口画布随动作变化，直接取窗口中心会让菜单忽高忽低。
+        body_center = getattr(self.parent, "body_center_global", None)
+        if callable(body_center):
+            current_center = body_center()
         else:
-            base_height = max(1, int(getattr(self.parent, "default_maid_height", self.parent.height())))
-
-        # 允许缩小时圆心随尺寸下移，但最低只到 0.4 倍对应的位置
-        min_scale_for_center = 0.4
-        min_center_y = int(round(bottom_y - (base_height * min_scale_for_center) / 2.0))
-        center_y = min(current_center.y(), min_center_y)
-        center_y -= self.MENU_VERTICAL_OFFSET_PX
+            current_center = self.parent.mapToGlobal(self.parent.rect().center())
+        center_y = current_center.y() - self.MENU_VERTICAL_OFFSET_PX
 
         screen = QApplication.screenAt(current_center)
         if screen is None:
@@ -406,6 +466,10 @@ class MaidActions:
             "codex_status": self.show_codex_status,
         }
 
+    def _ai_autonomy_label(self):
+        companion = self._companion()
+        return "关闭自主行动" if companion is not None and companion.autonomy else "开启自主行动"
+
     def can_open_menu(self):
         """所有菜单入口共用权限检查，提示不得打断正在拖动／下落的动作。"""
         if getattr(self.parent, "is_dying", False) or getattr(self.parent, "_edge_hidden", False):
@@ -450,6 +514,11 @@ class MaidActions:
         menu.setStyleSheet(list_menu_style(scale))
 
         menu_config = self._read_menu_config()
+        action_chat = QAction('对话', self.parent)
+        action_chat.triggered.connect(self.open_ai_chat)
+        menu.addAction(action_chat)
+        menu.addSeparator()
+
         app_menu = menu.addMenu("APP")
         populate_qmenu(
             app_menu,
@@ -475,6 +544,14 @@ class MaidActions:
         menu.addAction(action_todo)
 
         settings_menu = menu.addMenu("设置")
+
+        ai_menu = settings_menu.addMenu("AI 设置")
+        for label, handler in (("设置密钥", self.configure_ai_key),
+                               (self._ai_autonomy_label(), self.toggle_ai_autonomy),
+                               ("查看状态", self.show_ai_status)):
+            action = QAction(label, self.parent)
+            action.triggered.connect(lambda checked=False, h=handler: h())
+            ai_menu.addAction(action)
 
         scale_menu = settings_menu.addMenu("大小调整")
 
@@ -675,14 +752,22 @@ class MaidActions:
         ]
 
         # 构造顶层选项
+        ai_sub_items = [
+            {'label': '设置密钥', 'action': self.configure_ai_key},
+            {'label': self._ai_autonomy_label(), 'action': self.toggle_ai_autonomy},
+            {'label': '查看状态', 'action': self.show_ai_status},
+        ]
         setting_label = [
+            {'label': 'AI 设置', 'action': ai_sub_items},
             {'label': '大小调整', 'action': scale_sub_items},
             {'label': '下落模式', 'action': fall_mode_sub_items},
             {'label': '待机模式', 'action': idle_mode_sub_items},
             {'label': '关闭自启动' if startup.is_startup_enabled() else '开启自启动', 'action': self.toggle_startup},
             {'label': '关闭置顶' if self._is_always_on_top_enabled() else '开启置顶', 'action': self.toggle_always_on_top},
         ]
+        # 「对话」放在半圆最左端（阅读顺序第一个），最容易点到。
         top_items = [
+            {'label': '对话', 'action': self.open_ai_chat},
             {'label': 'APP', 'action': app_sub_items},
             {'label': 'TOOL', 'action': tools_sub_items},
             {'label': '待办', 'action': self.show_todo_panel},

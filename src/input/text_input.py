@@ -41,6 +41,33 @@ def get_text_input(parent_widget, title="输入", label="请输入内容:"):
     return None
 
 
+def get_secret_input(parent_widget, title, label):
+    """密钥输入框：内容以圆点显示。返回新密钥；点"删除已保存"返回空字符串；取消返回 None。"""
+    dialog = ThemedDialog(title, label, parent_widget)
+    editor = QLineEdit(dialog)
+    editor.setMaxLength(512)
+    editor.setEchoMode(QLineEdit.EchoMode.Password)
+    editor.setPlaceholderText("粘贴 API Key")
+    dialog.content_layout.addWidget(editor)
+    cleared = []
+
+    def clear_saved():
+        cleared.append(True)
+        dialog.accept()
+
+    dialog.add_action("删除已保存", clear_saved)
+    dialog.add_action("取消", dialog.reject)
+    dialog.add_action("保存", dialog.accept, primary=True)
+    dialog.finish_layout()
+    editor.setFocus()
+
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    if cleared:
+        return ""
+    return editor.text().strip() or None
+
+
 def _normalize_double_input_options(value, min_value, max_value, decimals, step):
     minimum = bounded_float(
         min_value,

@@ -15,7 +15,7 @@ from PyQt6.QtCore import QCoreApplication
 from src.config.loader import load_notion_sync_config
 from src.function.todo_store import _get_app_data_dir
 from src.services.notion_client import NotionClient, NotionError, TodoPropertyMapper
-from src.services.notion_credentials import CredentialError, delete_token, load_token, save_token
+from src.services.secret_store import NOTION_TOKEN, CredentialError, delete_secret, load_secret, save_secret
 
 
 def check(token, config):
@@ -45,23 +45,23 @@ def main(argv=None):
     group.add_argument("--clear", action="store_true", help="删除已保存的令牌")
     args = parser.parse_args(argv)
     # 应用数据目录依赖 Qt 应用名；与 `python -m src` 一样创建实例，令牌才会存到桌宠读取的位置。
-    app = QCoreApplication.instance() or QCoreApplication(sys.argv[:1])
+    _app = QCoreApplication.instance() or QCoreApplication(sys.argv[:1])  # noqa: F841 - 须持有实例
     data_dir = _get_app_data_dir()
 
     if args.clear:
-        delete_token(data_dir)
+        delete_secret(data_dir, NOTION_TOKEN)
         print("已删除本机保存的 Notion 令牌。")
         return 0
 
     if args.check:
-        token = load_token(data_dir)
+        token = load_secret(data_dir, NOTION_TOKEN)
         if not token:
             print("没有找到已保存的令牌。")
             return 1
     else:
         token = getpass.getpass("粘贴 Notion 令牌（输入不会显示）：").strip()
         try:
-            location = save_token(data_dir, token)
+            location = save_secret(data_dir, NOTION_TOKEN, token)
         except CredentialError as exc:
             print(f"保存失败：{exc}")
             return 1

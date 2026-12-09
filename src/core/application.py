@@ -41,7 +41,17 @@ def create_application(argv: Optional[Sequence[str]] = None) -> QApplication:
     return app
 
 
+def _make_console_output_safe() -> None:
+    """控制台编码（如 cp1252）无法表示中文时，用替代字符输出而不是抛异常中断启动。"""
+    for stream in (sys.stdout, sys.stderr):
+        # 打包后的窗口程序没有控制台，stream 为 None。
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+
+
 def run(argv: Optional[Sequence[str]] = None) -> int:
+    _make_console_output_safe()
     print(f"启动 Digit Maid... (Root: {runtime_root()})")
     app = create_application(argv)
 
@@ -53,6 +63,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     # Keep both the shared-memory lock and main window alive for the app lifetime.
     app._instance_lock = instance_lock
     app._maid_window = MaidWindow()
+    app._maid_window.fade_in()
     app._maid_window.show()
     print("桌宠已启动。右键点击桌宠可查看功能菜单。")
     return app.exec()

@@ -8,7 +8,7 @@ from PyQt6.QtCore import QStandardPaths
 from src.core.json_store import JsonStoreError, atomic_write_json, read_json_file
 
 
-from src.domain.todo import (
+from src.domain.todo import (  # noqa: F401 - 部分名称供 UI 和测试经由 todo_store 引用
     MAX_TODO_TEXT_CHARS, MAX_TODOS_PER_DATE, MAX_TODO_DATES, MAX_TOTAL_TODOS,
     # 兼容旧的私有名称；统一规则供 UI、读盘和写盘共同使用。
     normalize_ddl as _normalize_ddl_time,
@@ -91,7 +91,7 @@ def _normalize_items(items_by_date, *, strict_limits=False):
             normalized_date = date.fromisoformat(raw_date_key).isoformat()
         except ValueError:
             if strict_limits:
-                raise TodoDataLimitError(f"待办日期无效: {raw_date_key[:32]}")
+                raise TodoDataLimitError(f"待办日期无效: {raw_date_key[:32]}") from None
             continue
 
         if strict_limits and normalized_date in normalized:

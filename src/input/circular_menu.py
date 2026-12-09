@@ -251,6 +251,9 @@ class BubbleButton(QPushButton):
             painter.fillPath(path, QColor(self.text_color))
 
 class CircularMenuWidget(QWidget):
+    # 一页最多的常规按钮数（含翻页按钮）；顶层「对话 APP TOOL 待办 设置 关闭」正好一页。
+    MAX_BUTTONS_PER_PAGE = 6
+
     def __init__(self, items, center_pos, on_close_callback=None, menu_scale=1.0, parent=None):
         """
         items: list of dicts. [{'label': 'name', 'action': callable or sub_items_list}]
@@ -388,23 +391,25 @@ class CircularMenuWidget(QWidget):
 
         # 分页逻辑
         page_items = []
-        if len(regular_items) > 5:
+        per_page = self.MAX_BUTTONS_PER_PAGE
+        if len(regular_items) > per_page:
+            # 首页留一个位置给「>」，之后各页再留一个给「<」。
             start_idx = 0
             for i in range(self.current_page):
-                start_idx += 4 if i == 0 else 3
+                start_idx += per_page - 1 if i == 0 else per_page - 2
 
             items_left = len(regular_items) - start_idx
 
             if self.current_page == 0:
-                page_items.extend(regular_items[start_idx : start_idx + 4])
+                page_items.extend(regular_items[start_idx : start_idx + per_page - 1])
                 page_items.append({'label': '>', 'action': 'next_page'})
             else:
                 page_items.append({'label': '<', 'action': 'prev_page'})
-                if items_left > 4:
-                    page_items.extend(regular_items[start_idx : start_idx + 3])
+                if items_left > per_page - 1:
+                    page_items.extend(regular_items[start_idx : start_idx + per_page - 2])
                     page_items.append({'label': '>', 'action': 'next_page'})
                 else:
-                    page_items.extend(regular_items[start_idx : start_idx + 4])
+                    page_items.extend(regular_items[start_idx : start_idx + per_page - 1])
         else:
             page_items = regular_items.copy()
 
@@ -468,7 +473,7 @@ class CircularMenuWidget(QWidget):
             anim.setEasingCurve(QEasingCurve.Type.OutBack)
             anim.start(QPropertyAnimation.DeletionPolicy.KeepWhenStopped)
 
-            setattr(btn, 'anim', anim)
+            btn.anim = anim
             btn.set_target_pos(tar_x, tar_y, angle)
 
             def make_callback(item_meta):

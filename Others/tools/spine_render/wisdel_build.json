@@ -1,0 +1,25 @@
+{
+  "_说明": "维什戴尔基建模型的导出清单。source=骨骼里的动画名；overrides 在动画之上替换插槽贴片（F_EMO1 是主表情：EMO2 吼叫、EMO4 生气、EMO5 大笑、EMO6 流汗、EMO7 满足、EMO8 惊吓）；speed 调整播放速度；scale/fps 可按动作覆盖。",
+  "fps": 30,
+  "scale": 0.75,
+  "supersample": 2,
+  "padding": 6,
+  "premultiplied_alpha": true,
+  "animations": [
+    {"name": "idle", "source": "Relax", "loop": true},
+    {"name": "smile", "source": "Relax", "loop": true, "overrides": {"F_EMO1": "F_EMO7"}},
+    {"name": "think", "source": "Sit", "loop": true, "overrides": {"F_EMO1": "F_EMO7"}},
+    {"name": "interact", "source": "Interact", "loop": false},
+    {"name": "move", "source": "Move", "loop": true},
+    {"name": "sit", "source": "Sit", "loop": true},
+    {"name": "sleep", "source": "Sleep", "loop": true},
+    {"name": "special", "source": "Special", "loop": false, "fps": 20, "scale": 0.6},
+    {"name": "cheer", "source": "Interact", "loop": false, "overrides": {"F_EMO1": "F_EMO5"}},
+    {"name": "angry", "source": "Interact", "loop": false, "overrides": {"F_EMO1": "F_EMO4"}},
+    {"name": "shout", "source": "Interact", "loop": false, "speed": 1.3, "overrides": {"F_EMO1": "F_EMO2"}},
+    {"name": "fly", "source": "Relax", "loop": true, "overrides": {"F_EMO1": "F_EMO5"}},
+    {"name": "sweat", "source": "Move", "loop": true, "speed": 1.4, "overrides": {"F_EMO1": "F_EMO6"}},
+    {"name": "die", "source": "Interact", "loop": false, "speed": 1.6, "overrides": {"F_EMO1": "F_EMO8"}},
+    {"name": "start", "source": "Relax", "loop": false, "overrides": {"F_EMO1": "F_EMO7"}}
+  ]
+}

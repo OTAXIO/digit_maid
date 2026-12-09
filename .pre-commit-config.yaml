@@ -1,0 +1,23 @@
+# 安装：python -m pip install pre-commit && pre-commit install
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=4096"]
+      # 防止把个人配置和凭据带进仓库
+      - id: forbid-new-submodules
+  - repo: local
+    hooks:
+      - id: forbid-private-config
+        name: 禁止提交 config/private.yaml
+        entry: config/private.yaml 只保存在本机，不能提交
+        language: fail
+        files: ^config/private\.yaml$
