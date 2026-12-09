@@ -53,6 +53,8 @@ class CompanionContext:
     overdue: tuple[str, ...] = ()
     idle_minutes: int = 0
     pet_action: str = "idle"
+    # 主人关闭 share_todos 时为 False：完全不提待办，避免让模型误以为"没有待办"。
+    todos_shared: bool = True
 
 
 def build_system_prompt(extra_persona: str = "", choices: Optional[dict[str, str]] = None) -> str:
@@ -66,9 +68,8 @@ def build_system_prompt(extra_persona: str = "", choices: Optional[dict[str, str
 _WEEKDAYS = "一二三四五六日"
 
 
-def describe_context(context: CompanionContext) -> str:
-    now = context.now
-    lines = [f"现在是 {now:%Y-%m-%d} 星期{_WEEKDAYS[now.weekday()]} {now:%H:%M}。"]
+def _describe_todos(context: CompanionContext) -> list[str]:
+    lines = []
     if context.todos_today:
         shown = "；".join(context.todos_today[:6])
         more = f" 等 {len(context.todos_today)} 项" if len(context.todos_today) > 6 else ""
@@ -79,6 +80,14 @@ def describe_context(context: CompanionContext) -> str:
         lines.append("主人目前没有未完成的待办。")
     if context.overdue:
         lines.append("已经过了截止时间的：" + "；".join(context.overdue[:4]) + "。")
+    return lines
+
+
+def describe_context(context: CompanionContext) -> str:
+    now = context.now
+    lines = [f"现在是 {now:%Y-%m-%d} 星期{_WEEKDAYS[now.weekday()]} {now:%H:%M}。"]
+    if context.todos_shared:
+        lines.extend(_describe_todos(context))
     if context.idle_minutes >= 5:
         lines.append(f"主人已经 {context.idle_minutes} 分钟没有和你互动了。")
     lines.append(f"你现在的动作：{context.pet_action}。")

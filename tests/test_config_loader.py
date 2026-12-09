@@ -2,6 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from src.config.loader import load_ai_config
 
 from src.config import (
     ConfigError,
@@ -16,6 +17,13 @@ class ConfigLoaderTests(unittest.TestCase):
         path = Path(directory, name)
         path.write_text(content, encoding="utf-8")
         return path
+
+    def test_utf8_bom_does_not_hide_first_key(self):
+        # 记事本／PowerShell 5.1 保存的文件带 BOM，第一个段落不能因此被忽略。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "private.yaml")
+            path.write_text("ai:\n  model: bom-model\n", encoding="utf-8-sig")
+            self.assertEqual(load_ai_config(path)["model"], "bom-model")
 
     def test_unsafe_yaml_constructor_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

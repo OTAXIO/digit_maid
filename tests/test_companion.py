@@ -63,6 +63,10 @@ class ContextTests(unittest.TestCase):
         self.assertIn("09:00 晨会", text)
         self.assertIn("12 分钟", text)
 
+    def test_unshared_todos_are_not_mentioned(self):
+        text = describe_context(CompanionContext(now=datetime(2026, 1, 1, 9, 0), todos_shared=False))
+        self.assertNotIn("待办", text)
+
     def test_user_text_is_wrapped_and_bounded(self):
         content = wrap_user_message(CompanionContext(now=datetime(2026, 1, 1, 9, 0)), "你" * 2000)
         self.assertIn("[主人说]", content)

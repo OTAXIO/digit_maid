@@ -251,6 +251,7 @@ class CompanionManager(QObject):
             overdue=tuple(overdue),
             idle_minutes=int((time.monotonic() - self._last_interaction) // 60),
             pet_action=str(getattr(self.maid, "current_action", "idle")),
+            todos_shared=bool(self.config.get("share_todos", True)),
         )
 
     # ---------- 主动搭话 ----------
