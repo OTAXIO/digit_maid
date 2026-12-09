@@ -61,17 +61,24 @@ class LLMClient:
         self._client = sdk_client
         self.model = model
         self.max_tokens = max_tokens
+        # 桌宠只需要一两句短回复：默认关闭思考模式以降低延迟和费用。
+        # 部分兼容网关不认识 thinking 参数，被拒一次后就不再发送。
+        self._send_thinking = True
+
+    def _create(self, system, messages):
+        options = {"thinking": {"type": "disabled"}} if self._send_thinking else {}
+        return self._client.messages.create(
+            model=self.model, max_tokens=self.max_tokens, system=system, messages=messages, **options)
 
     def complete(self, system: str, messages: list[dict[str, str]]) -> str:
         try:
-            response = self._client.messages.create(
-                model=self.model,
-                max_tokens=self.max_tokens,
-                system=system,
-                messages=messages,
-                # 桌宠只需要一两句短回复：关闭思考模式，降低延迟和费用。
-                thinking={"type": "disabled"},
-            )
+            try:
+                response = self._create(system, messages)
+            except Exception as exc:
+                if not (self._send_thinking and anthropic is not None and isinstance(exc, anthropic.BadRequestError)):
+                    raise
+                self._send_thinking = False
+                response = self._create(system, messages)
         except LLMError:
             raise
         except Exception as exc:  # SDK 与网络层的所有异常统一转成可展示的原因

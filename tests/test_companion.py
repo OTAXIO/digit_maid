@@ -111,6 +111,10 @@ class AIConfigTests(unittest.TestCase):
         self.assertEqual(config["base_url"], "https://example.com/anthropic")
         self.assertEqual(config["model"], "other-model")
 
+    def test_trailing_v1_is_removed_because_sdk_appends_it(self):
+        config = self.load("ai:\n  base_url: https://models.sjtu.edu.cn/api/v1/\n  model: deepseek-chat\n")
+        self.assertEqual(config["base_url"], "https://models.sjtu.edu.cn/api")
+
     def test_insecure_remote_url_disables_ai(self):
         for url in ("http://example.com", "http://localhost.evil.com", "ftp://x"):
             with self.subTest(url=url):
@@ -126,13 +130,17 @@ class AIConfigTests(unittest.TestCase):
 
 class _FakeAnthropicHandler(BaseHTTPRequestHandler):
     status = 200
+    reject_thinking = False
     reply_text = '{"say": "你好呀", "action": "talk"}'
     requests = []
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         type(self).requests.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body})
-        if self.status == 200:
+        if self.reject_thinking and "thinking" in body:
+            self.status_override = 400
+            payload = {"type": "error", "error": {"type": "invalid_request_error", "message": "unknown field"}}
+        elif self.status == 200:
             payload = {
                 "id": "msg_test", "type": "message", "role": "assistant", "model": body["model"],
                 "content": [{"type": "text", "text": self.reply_text}],
@@ -142,7 +150,7 @@ class _FakeAnthropicHandler(BaseHTTPRequestHandler):
         else:
             payload = {"type": "error", "error": {"type": "authentication_error", "message": "secret detail"}}
         data = json.dumps(payload).encode()
-        self.send_response(self.status)
+        self.send_response(getattr(self, "status_override", self.status))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -157,6 +165,7 @@ class LLMClientTests(unittest.TestCase):
 
     def setUp(self):
         _FakeAnthropicHandler.status = 200
+        _FakeAnthropicHandler.reject_thinking = False
         _FakeAnthropicHandler.requests = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeAnthropicHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -178,6 +187,14 @@ class LLMClientTests(unittest.TestCase):
         self.assertEqual(request["body"]["thinking"], {"type": "disabled"})
         self.assertEqual(request["body"]["system"], "system")
         self.assertEqual(request["body"]["max_tokens"], 200)
+
+    def test_gateway_rejecting_thinking_is_retried_without_it(self):
+        _FakeAnthropicHandler.reject_thinking = True
+        client = self.client()
+        for _ in range(2):
+            self.assertIn("你好呀", client.complete("system", [{"role": "user", "content": "hi"}]))
+        sent = [("thinking" in r["body"]) for r in _FakeAnthropicHandler.requests]
+        self.assertEqual(sent, [True, False, False])  # 被拒一次后不再发送
 
     def test_auth_error_is_described_without_server_detail(self):
         _FakeAnthropicHandler.status = 401

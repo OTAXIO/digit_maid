@@ -295,7 +295,11 @@ def load_ai_config(path: Optional[Path] = None) -> dict[str, Any]:
     base_url = clean_scalar(payload.get("base_url"), max_chars=300)
     if base_url is not None:
         if _is_allowed_base_url(base_url):
-            config["base_url"] = base_url.rstrip("/")
+            # SDK 会自己拼上 /v1/messages；服务商文档常给出以 /v1 结尾的地址，这里去掉避免变成 /v1/v1。
+            normalized = base_url.rstrip("/")
+            if normalized.lower().endswith("/v1"):
+                normalized = normalized[:-3]
+            config["base_url"] = normalized
         else:
             print("ai.base_url 必须是 https 地址，AI 对话保持关闭")
             config["enabled"] = False

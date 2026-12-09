@@ -26,6 +26,8 @@ notion_sync:
 # 密钥不要写在这里：右键菜单 TOOL → AI 陪伴 → 设置密钥，加密保存在本机；
 # 也可以用环境变量 DIGITMAID_LLM_API_KEY 提供。
 # 使用官方 anthropic SDK，任何兼容 Anthropic Messages API 的服务都可用，换服务商只改 base_url 和 model。
+# base_url 填服务商给的地址即可，末尾的 /v1 会自动去掉（SDK 自己拼 /v1/messages）。
+# 例：上海交大校内服务 base_url: https://models.sjtu.edu.cn/api/v1，model: deepseek-chat
 ai:
   # 保存密钥后默认开启；写 false 彻底关闭（不发任何请求）
   enabled: true
