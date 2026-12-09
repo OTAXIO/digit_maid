@@ -19,13 +19,16 @@ def runtime_datas(repo_root):
         if path.suffix.lower() == ".gif" and path.name not in animation_config:
             continue
         datas.append((str(path), str(Path("resource") / relative.parent)))
-    # 逐个打包配置文件；本地的 private.yaml 含个人信息，绝不打进安装包。
-    datas += [
-        (str(path), "config")
-        for path in sorted((repo_root / "config").iterdir())
-        if path.is_file() and path.name != "private.yaml"
-    ]
+    datas += [(str(path), "config") for path in sorted((repo_root / "config").iterdir()) if is_shippable_config(path)]
     return datas
+
+
+def is_shippable_config(path):
+    """只打包 .yaml 配置。个人配置及其各种变体（大小写、.yml、备份）一律排除，只放行模板。"""
+    name = path.name.lower()
+    if not path.is_file() or not name.endswith(".yaml"):
+        return False
+    return not name.startswith("private") or name == "private.example.yaml"
 
 
 # 运行时不需要、但会被环境里的可选依赖顺带拉进来的大包（例如 pygments → PIL → numpy/MKL，
