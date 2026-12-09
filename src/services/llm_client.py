@@ -8,10 +8,22 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-try:  # 顶层导入，PyInstaller 才能把 SDK 打进安装包；缺失时 AI 功能报错但桌宠照常运行。
-    import anthropic
-except ImportError:  # pragma: no cover - 取决于安装环境
-    anthropic = None
+_anthropic = None
+
+
+def _sdk():
+    """首次用到时才导入 SDK：import anthropic 约需 2 秒，放在模块顶层会拖慢桌宠启动。
+
+    函数里的 import 语句 PyInstaller 同样能扫描到，打包不受影响；缺失时 AI 功能报错但桌宠照常运行。
+    """
+    global _anthropic
+    if _anthropic is None:
+        try:
+            import anthropic
+        except ImportError:  # pragma: no cover - 取决于安装环境
+            return None
+        _anthropic = anthropic
+    return _anthropic
 
 
 class LLMError(RuntimeError):
@@ -19,6 +31,7 @@ class LLMError(RuntimeError):
 
 
 def _describe_error(exc: Exception) -> str:
+    anthropic = _sdk()
     if anthropic is None:
         return f"请求失败：{type(exc).__name__}"
     if isinstance(exc, anthropic.AuthenticationError):
@@ -53,21 +66,27 @@ class LLMClient:
         timeout: float = 30,
         sdk_client: Optional[Any] = None,
     ):
-        if sdk_client is None:
-            if anthropic is None:
-                raise LLMError("缺少 anthropic 依赖，请运行 pip install -r requirements.txt")
-            # 显式传入地址和密钥，不受本机 ANTHROPIC_* 环境变量影响；桌宠场景重试一次足够。
-            sdk_client = anthropic.Anthropic(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=1)
+        # SDK 客户端在第一次请求时（后台线程里）才创建，避免启动时在界面线程导入 SDK。
         self._client = sdk_client
+        self._client_options = {"api_key": api_key, "base_url": base_url, "timeout": timeout}
         self.model = model
         self.max_tokens = max_tokens
         # 桌宠只需要一两句短回复：默认关闭思考模式以降低延迟和费用。
         # 部分兼容网关不认识 thinking 参数，被拒一次后就不再发送。
         self._send_thinking = True
 
+    def _sdk_client(self):
+        if self._client is None:
+            anthropic = _sdk()
+            if anthropic is None:
+                raise LLMError("缺少 anthropic 依赖，请运行 pip install -r requirements.txt")
+            # 显式传入地址和密钥，不受本机 ANTHROPIC_* 环境变量影响；桌宠场景重试一次足够。
+            self._client = anthropic.Anthropic(**self._client_options, max_retries=1)
+        return self._client
+
     def _create(self, system, messages):
         options = {"thinking": {"type": "disabled"}} if self._send_thinking else {}
-        return self._client.messages.create(
+        return self._sdk_client().messages.create(
             model=self.model, max_tokens=self.max_tokens, system=system, messages=messages, **options)
 
     def complete(self, system: str, messages: list[dict[str, str]]) -> str:
@@ -75,7 +94,7 @@ class LLMClient:
             try:
                 response = self._create(system, messages)
             except Exception as exc:
-                if not (self._send_thinking and anthropic is not None and isinstance(exc, anthropic.BadRequestError)):
+                if not (self._send_thinking and _sdk() is not None and isinstance(exc, _sdk().BadRequestError)):
                     raise
                 self._send_thinking = False
                 response = self._create(system, messages)
