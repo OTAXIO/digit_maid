@@ -14,10 +14,11 @@ from datetime import datetime
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 from src.config.base import ConfigError
-from src.config.loader import DEFAULT_AI_CONFIG, load_ai_config
+from src.config.loader import DEFAULT_AI_CONFIG, load_agent_prompt, load_ai_config
 from src.domain.companion import (
     ACTION_CHOICES,
     CompanionContext,
+    CompanionReply,
     ConversationMemory,
     build_system_prompt,
     in_quiet_hours,
@@ -31,13 +32,17 @@ from src.services.secret_store import LLM_API_KEY, CredentialError, delete_secre
 SPEAKER = "维维美"
 # 这些动作本身就是持续状态，播完不必回到 idle；其余动作按单次播放。
 LOOPING_REPLY_ACTIONS = {"sit", "sleep"}
+# 不是动画名的选择项：walk 走桌宠自带的散步流程（播放 move 并横向移动，之后自然坐下、睡觉）。
+ACTION_ASSETS = {"walk": "move"}
 # 桌宠处于这些动作时才允许被 AI 改动作，避免打断走动、下落、隐藏等流程。
 INTERRUPTIBLE_ACTIONS = {"idle", "sit", "sleep", "think", "talk", "interact", "special", "sweat"}
 
 
 class CompanionManager(QObject):
     _finished = pyqtSignal(int, str, object, str, bool)  # 请求编号、用户消息、模型原文、错误、是否用户发起
-    reply_presented = pyqtSignal(object)
+    reply_presented = pyqtSignal(object, bool)  # 回复、是否回应用户
+    request_failed = pyqtSignal(str)
+    busy_changed = pyqtSignal(bool)
 
     CHECK_INTERVAL_MS = 60_000
 
@@ -61,8 +66,12 @@ class CompanionManager(QObject):
                 config = dict(DEFAULT_AI_CONFIG, enabled=False)
         self.config = config
         self.choices = self._available_choices()
-        self.system_prompt = build_system_prompt(config.get("persona", ""), self.choices)
+        # 角色设定来自 config/agent.md（可编辑），个人补充来自 private.yaml 的 ai.persona。
+        self.system_prompt = build_system_prompt(load_agent_prompt(), config.get("persona", ""), self.choices)
+        # 对话模式（屏幕中央输入条打开）期间暂停自主行动，避免抢话。
+        self.chat_mode = False
         self._last_interaction = time.monotonic()
+        self._last_spoke_at = None  # 上次自主开口的时间（monotonic）
         self._next_proactive_at = None
         self._finished.connect(self._on_finished)
         self.timer = QTimer(self)
@@ -95,7 +104,7 @@ class CompanionManager(QObject):
         actions = (getattr(self.maid, "anim_cfg", None) or {}).get("actions", {})
         choices = {}
         for name, description in ACTION_CHOICES.items():
-            assets = str(actions.get(name, ""))
+            assets = str(actions.get(ACTION_ASSETS.get(name, name), ""))
             names = [part.strip() for part in assets.split(",") if part.strip()]
             if library is None or any(library.available(part) for part in names):
                 choices[name] = description
@@ -149,6 +158,16 @@ class CompanionManager(QObject):
     def note_interaction(self):
         self._last_interaction = time.monotonic()
 
+    def set_chat_mode(self, enabled):
+        self.chat_mode = bool(enabled)
+        self.note_interaction()
+        if not enabled:
+            self._schedule_proactive()
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        self.busy_changed.emit(busy)
+
     # ---------- 请求 ----------
     def ask(self, text):
         text = (text or "").strip()
@@ -158,7 +177,6 @@ class CompanionManager(QObject):
         self._schedule_proactive()
         if self._pet_can_act():
             self.maid.play_action("think", force_loop=True)
-        self.maid.dialogue_system.say("嗯……让本小姐想想。", duration_ms=30000)
         return self._send(text)
 
     def speak_proactively(self):
@@ -169,7 +187,7 @@ class CompanionManager(QObject):
     def _send(self, user_text):
         content = wrap_user_message(self._collect_context(), user_text)
         messages = self.memory.messages_with(content)
-        self._busy = True
+        self._set_busy(True)
         self._request_id += 1
         worker = threading.Thread(
             target=self._run_request,
@@ -192,30 +210,54 @@ class CompanionManager(QObject):
     def _on_finished(self, request_id, content, raw, error, from_user):
         if request_id != self._request_id:
             return
-        self._busy = False
+        self._set_busy(False)
         if self._stopped:
             return
         if raw is None:
-            # 主动搭话失败只记录，不打扰用户；用户提问失败要给出原因。
+            # 自主行动失败只记录，不打扰用户；用户提问失败要给出原因。
             self.last_error = error
             print(f"AI 回复失败: {error}")
             if from_user:
                 self.maid.dialogue_system.show_message(SPEAKER, f"唔，没听清……（{self.last_error}）", duration_ms=5000)
+                self.request_failed.emit(error)
                 self._settle_after_thinking()
             return
         self.last_error = None
         self.memory.record(content, raw)
         reply = parse_reply(raw, self.choices)
-        self._present(reply)
+        self._present(reply, from_user)
 
-    def _present(self, reply):
-        duration = min(15000, max(4000, 2500 + 160 * len(reply.say)))
-        self.maid.dialogue_system.say(reply.say, duration_ms=duration)
-        if reply.action and reply.action != "idle" and self._pet_can_act():
-            self.maid.play_action(reply.action, force_loop=reply.action in LOOPING_REPLY_ACTIONS)
+    def _speech_on_cooldown(self):
+        cooldown = self.config.get("speak_cooldown_minutes", 0)
+        return bool(cooldown) and self._last_spoke_at is not None and (
+            time.monotonic() - self._last_spoke_at < cooldown * 60)
+
+    def _present(self, reply, from_user=True):
+        if not from_user and reply.say:
+            # 自主开口有冷却：模型没遵守提示时在这里兜底，只保留动作。
+            if self._speech_on_cooldown():
+                reply = CompanionReply("", reply.action)
+            else:
+                self._last_spoke_at = time.monotonic()
+        if reply.say:
+            duration = min(15000, max(4000, 2500 + 160 * len(reply.say)))
+            self.maid.dialogue_system.say(reply.say, duration_ms=duration)
+        action = reply.action
+        if action and action != "idle" and self._pet_can_act():
+            if action == "walk":
+                self._start_walk()
+            else:
+                self.maid.play_action(action, force_loop=action in LOOPING_REPLY_ACTIONS)
         else:
             self._settle_after_thinking()
-        self.reply_presented.emit(reply)
+        self.reply_presented.emit(reply, from_user)
+
+    def _start_walk(self):
+        start = getattr(self.maid, "_enter_wander_stage", None)
+        if start is not None:
+            start()
+        else:
+            self.maid.play_action("move")
 
     def _settle_after_thinking(self):
         if getattr(self.maid, "current_action", None) == "think" and self._pet_can_act():
@@ -252,6 +294,9 @@ class CompanionManager(QObject):
             idle_minutes=int((time.monotonic() - self._last_interaction) // 60),
             pet_action=str(getattr(self.maid, "current_action", "idle")),
             todos_shared=bool(self.config.get("share_todos", True)),
+            minutes_since_spoke=(None if self._last_spoke_at is None
+                                 else int((time.monotonic() - self._last_spoke_at) // 60)),
+            speech_on_cooldown=self._speech_on_cooldown(),
         )
 
     # ---------- 主动搭话 ----------
@@ -280,7 +325,7 @@ class CompanionManager(QObject):
         return getattr(maid, "current_action", "idle") in INTERRUPTIBLE_ACTIONS
 
     def _on_tick(self):
-        if self._next_proactive_at is None or not self.available or self._busy:
+        if self._next_proactive_at is None or not self.available or self._busy or self.chat_mode:
             return
         if time.monotonic() < self._next_proactive_at:
             return

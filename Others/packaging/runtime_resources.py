@@ -24,9 +24,13 @@ def runtime_datas(repo_root):
 
 
 def is_shippable_config(path):
-    """只打包 .yaml 配置。个人配置及其各种变体（大小写、.yml、备份）一律排除，只放行模板。"""
+    """只打包 .yaml 配置和 AI 角色设定 agent.md。个人配置及其各种变体（大小写、.yml、备份）一律排除，只放行模板。"""
     name = path.name.lower()
-    if not path.is_file() or not name.endswith(".yaml"):
+    if not path.is_file():
+        return False
+    if name == "agent.md":
+        return True
+    if not name.endswith(".yaml"):
         return False
     return not name.startswith("private") or name == "private.example.yaml"
 

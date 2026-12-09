@@ -11,32 +11,38 @@ from dataclasses import dataclass
 from datetime import datetime, time
 from typing import Iterable, Optional
 
-# 模型可以选择的动作，以及写进提示词的说明。键是 maid_animations.yaml 里的动作名。
+# 模型可以选择的动作，以及写进提示词的说明。键是 maid_animations.yaml 里的动作名；
+# walk 不是动画名，由 UI 层转成桌宠自带的散步流程。
 ACTION_CHOICES: dict[str, str] = {
     "idle": "站着，平常状态",
     "talk": "开心地比划，适合打招呼、夸奖、鼓励",
     "special": "华丽的大动作，适合非常兴奋或炫耀",
-    "think": "坐下思考，适合认真回答问题",
-    "sit": "坐下休息，适合闲聊、陪伴",
+    "think": "坐下托腮思考，适合认真回答问题",
+    "sit": "坐下休息，适合闲聊、陪伴、发呆",
     "sleep": "打瞌睡，适合深夜或无聊时",
     "sweat": "流汗慌张，适合着急、提醒快到期的待办",
+    "walk": "在桌面上散步溜达，适合无聊或想换个地方",
     "interact": "回应主人的触碰",
 }
 
 MAX_SAY_CHARS = 120
 MAX_USER_CHARS = 500
-PROACTIVE_PROMPT = "（主人没有说话。结合当前情境，主动对主人说一句自然的话；没有合适的话题就聊点轻松的。）"
+PROACTIVE_PROMPT = (
+    "（主人没有说话，现在轮到你自主行动。结合情境决定做什么：多数时候只做一个动作、say 留空；"
+    "只有在有理由时才开口，例如提醒快到期的待办、劝深夜休息、太久没被理会。）"
+)
 
-BASE_PERSONA = """你是住在主人电脑桌面上的桌宠「维维美」（维什戴尔的 Q 版形象）。
-性格：自信、有点傲娇、嘴上不饶人但其实很关心主人；说话简短俏皮，偶尔自称「本小姐」。
-你会看到当前时间、主人今天的待办和主人的状态。可以据此提醒、鼓励或闲聊，但不要每次都提待办。
+# 角色设定见 config/agent.md；文件缺失时用这段兜底，保证功能可用。
+FALLBACK_AGENT = """你是住在主人电脑桌面上的桌宠「维维美」（维什戴尔的 Q 版形象）。
+性格自信、有点傲娇，嘴上不饶人但很关心主人；自称「本小姐」，说话简短俏皮。"""
 
-规则：
-1. 只输出一个 JSON 对象，不要输出其他文字，格式：{"say": "要说的话", "action": "动作名"}
-2. say 用中文，口语化，不超过 50 个字；不要使用 Markdown 和表情符号代码。
-3. action 从下列动作中选一个最贴合语气的：
-%s
-4. 你不能替主人操作电脑、打开网页或修改待办；被要求时说明自己做不到即可。"""
+# 输出协议放在代码里而不是 agent.md：用户改人设时不会破坏程序解析。
+OUTPUT_PROTOCOL = """## 输出格式（必须遵守）
+
+1. 只输出一个 JSON 对象，不要输出任何其他文字：{"say": "要说的话", "action": "动作名"}
+2. say 是你要说出口的话，中文口语，不超过 50 个字；不想说话时 say 为空字符串。主人和你说话时必须回答，不能留空。
+3. action 必须从下列动作里选一个最贴合当下的：
+%s"""
 
 
 @dataclass(frozen=True)
@@ -55,14 +61,21 @@ class CompanionContext:
     pet_action: str = "idle"
     # 主人关闭 share_todos 时为 False：完全不提待办，避免让模型误以为"没有待办"。
     todos_shared: bool = True
+    # 距上次自主开口的分钟数；None 表示本次启动后还没开过口。
+    minutes_since_spoke: Optional[int] = None
+    # 自主行动时是否还在开口冷却期内（冷却期内只能做动作）。
+    speech_on_cooldown: bool = False
 
 
-def build_system_prompt(extra_persona: str = "", choices: Optional[dict[str, str]] = None) -> str:
+def build_system_prompt(
+    agent_text: str = "", extra_persona: str = "", choices: Optional[dict[str, str]] = None
+) -> str:
     options = "\n".join(f"   - {name}：{desc}" for name, desc in (choices or ACTION_CHOICES).items())
-    prompt = BASE_PERSONA % options
+    parts = [agent_text.strip() or FALLBACK_AGENT]
     if extra_persona.strip():
-        prompt += "\n\n主人补充的设定：\n" + extra_persona.strip()
-    return prompt
+        parts.append("## 主人的个人补充（优先于上面的设定）\n\n" + extra_persona.strip())
+    parts.append(OUTPUT_PROTOCOL % options)
+    return "\n\n".join(parts)
 
 
 _WEEKDAYS = "一二三四五六日"
@@ -94,11 +107,19 @@ def describe_context(context: CompanionContext) -> str:
     return "\n".join(lines)
 
 
+def _describe_speech_budget(context: CompanionContext) -> str:
+    if context.speech_on_cooldown:
+        return "你刚开过口，这一轮只做动作，say 必须留空。"
+    if context.minutes_since_spoke is None:
+        return "你这次启动后还没主动说过话。"
+    return f"你上次主动说话是 {context.minutes_since_spoke} 分钟前。"
+
+
 def wrap_user_message(context: CompanionContext, user_text: Optional[str]) -> str:
     """情境放在每条用户消息前面：历史里保留当时的情境，模型不会把旧时间当成现在。"""
     situation = describe_context(context)
     if user_text is None:
-        return f"[情境]\n{situation}\n\n{PROACTIVE_PROMPT}"
+        return f"[情境]\n{situation}\n{_describe_speech_budget(context)}\n\n{PROACTIVE_PROMPT}"
     return f"[情境]\n{situation}\n\n[主人说]\n{user_text.strip()[:MAX_USER_CHARS]}"
 
 
@@ -114,7 +135,10 @@ def _clean_say(text: str) -> str:
 
 
 def parse_reply(raw: str, allowed_actions: Iterable[str] = ACTION_CHOICES) -> CompanionReply:
-    """解析 {"say", "action"}；模型没按格式输出时，把整段文字当作台词、不触发动作。"""
+    """解析 {"say", "action"}；say 可以为空（只做动作）。
+
+    模型没按格式输出时，把整段文字当作台词、不触发动作。
+    """
     allowed = set(allowed_actions)
     text = _CODE_FENCE.sub("", raw.strip())
     match = _JSON_OBJECT.search(text)
@@ -123,9 +147,13 @@ def parse_reply(raw: str, allowed_actions: Iterable[str] = ACTION_CHOICES) -> Co
             payload = json.loads(match.group(0))
         except json.JSONDecodeError:
             payload = None
-        if isinstance(payload, dict) and isinstance(payload.get("say"), str) and payload["say"].strip():
+        if isinstance(payload, dict):
             action = payload.get("action")
-            return CompanionReply(_clean_say(payload["say"]), action if action in allowed else None)
+            action = action if action in allowed else None
+            say = payload.get("say")
+            say = _clean_say(say) if isinstance(say, str) else ""
+            if say or action:
+                return CompanionReply(say, action)
     return CompanionReply(_clean_say(_JSON_OBJECT.sub("", text) or text), None)
 
 

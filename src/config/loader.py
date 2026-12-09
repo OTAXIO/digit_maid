@@ -251,8 +251,10 @@ DEFAULT_AI_CONFIG = {
     "persona": "",
     # 是否把今天的待办标题发给模型，用于提醒和闲聊。
     "share_todos": True,
-    # 主动搭话的平均间隔（分钟）；0 表示只在被叫到时说话。
-    "proactive_minutes": 25,
+    # 自主行动的平均间隔（分钟）：到点时由模型决定做个动作或说句话；0 表示关闭自主行动。
+    "proactive_minutes": 12,
+    # 自主开口的最短间隔（分钟）：冷却期内自主行动只做动作不说话；回答主人不受限制。0 表示不限制。
+    "speak_cooldown_minutes": 45,
     # 安静时段内不主动搭话，格式 HH:MM-HH:MM，可跨零点。
     "quiet_hours": "23:30-08:00",
 }
@@ -314,7 +316,39 @@ def load_ai_config(path: Optional[Path] = None) -> dict[str, Any]:
         config["persona"] = persona.strip()[:2000]
     config["proactive_minutes"] = int(_bounded_number(
         payload.get("proactive_minutes"), config["proactive_minutes"], 0, 24 * 60))
+    config["speak_cooldown_minutes"] = int(_bounded_number(
+        payload.get("speak_cooldown_minutes"), config["speak_cooldown_minutes"], 0, 24 * 60))
     if "quiet_hours" in payload:
         # 写成空字符串表示全天都可以主动搭话。
         config["quiet_hours"] = _parse_quiet_hours(payload.get("quiet_hours")) or ""
     return config
+
+
+AGENT_PROMPT_FILENAME = "agent.md"
+MAX_AGENT_PROMPT_BYTES = 32 * 1024
+
+
+def agent_prompt_paths() -> list[Path]:
+    """打包版优先读 exe 旁边的 agent.md（便于修改人设），其次读随包附带的默认设定。"""
+    paths = []
+    if getattr(sys, "frozen", False):
+        paths.append(Path(sys.executable).resolve().parent / AGENT_PROMPT_FILENAME)
+    paths.append(config_path(AGENT_PROMPT_FILENAME))
+    return paths
+
+
+def load_agent_prompt(path: Optional[Path] = None) -> str:
+    """读取 AI 角色设定（Markdown 原文）；文件缺失、过大或无法解码时返回空串，由调用方兜底。"""
+    for candidate in [Path(path)] if path is not None else agent_prompt_paths():
+        try:
+            raw = candidate.read_bytes()
+        except OSError:
+            continue
+        if len(raw) > MAX_AGENT_PROMPT_BYTES:
+            print(f"{candidate} 超过 {MAX_AGENT_PROMPT_BYTES // 1024} KB，已忽略")
+            continue
+        try:
+            return raw.decode("utf-8-sig").strip()
+        except UnicodeDecodeError:
+            print(f"{candidate} 不是 UTF-8 编码，已忽略")
+    return ""

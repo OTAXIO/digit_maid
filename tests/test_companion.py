@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtWidgets import QApplication
 
-from src.config.loader import load_ai_config
+from src.config.loader import load_agent_prompt, load_ai_config
 from src.domain.companion import (
     CompanionContext,
     ConversationMemory,
@@ -72,11 +72,33 @@ class ContextTests(unittest.TestCase):
         self.assertIn("[主人说]", content)
         self.assertLess(len(content), 800)
 
-    def test_system_prompt_lists_only_given_actions(self):
-        prompt = build_system_prompt("叫我队长", {"idle": "站着"})
+    def test_system_prompt_combines_agent_persona_and_protocol(self):
+        prompt = build_system_prompt("# 角色\n傲娇的桌宠", "叫我队长", {"idle": "站着"})
+        self.assertIn("傲娇的桌宠", prompt)
+        self.assertIn("叫我队长", prompt)
         self.assertIn("idle：站着", prompt)
         self.assertNotIn("special", prompt)
-        self.assertIn("叫我队长", prompt)
+        # 输出协议总在最后，用户改人设不会把它覆盖掉
+        self.assertLess(prompt.index("叫我队长"), prompt.index('{"say"'))
+
+    def test_missing_agent_file_falls_back_to_builtin_persona(self):
+        self.assertIn("维维美", build_system_prompt("", "", {"idle": "站着"}))
+
+    def test_project_agent_file_is_loaded(self):
+        text = load_agent_prompt()
+        self.assertIn("本小姐", text)
+        self.assertNotIn('{"say"', text)  # 协议不该写在可编辑的人设里
+
+    def test_action_only_reply_is_accepted(self):
+        reply = parse_reply('{"say": "", "action": "walk"}')
+        self.assertEqual((reply.say, reply.action), ("", "walk"))
+        self.assertEqual(parse_reply('{"say": "", "action": "fly"}').say, '{"say": "", "action": "fly"}')
+
+    def test_proactive_prompt_reports_speech_cooldown(self):
+        now = datetime(2026, 1, 1, 9, 0)
+        self.assertIn("say 必须留空", wrap_user_message(CompanionContext(now=now, speech_on_cooldown=True), None))
+        self.assertIn("50 分钟前", wrap_user_message(CompanionContext(now=now, minutes_since_spoke=50), None))
+        self.assertNotIn("分钟前", wrap_user_message(CompanionContext(now=now, minutes_since_spoke=50), "你好"))
 
     def test_quiet_hours_cross_midnight(self):
         self.assertTrue(in_quiet_hours(datetime(2026, 1, 1, 23, 45), "23:30-08:00"))
@@ -297,6 +319,38 @@ class CompanionManagerTests(unittest.TestCase):
         self.wait_idle(manager)
         self.assertEqual(len(maid.dialogue_system.messages), count)
         self.assertEqual(len(manager.memory), 0)
+
+    def test_proactive_speech_has_cooldown_but_user_replies_do_not(self):
+        line = '{"say": "喂，在干嘛", "action": "talk"}'
+        manager, maid, _ = self.make([line, line, line, line], speak_cooldown_minutes=45)
+        manager.speak_proactively()
+        self.wait_idle(manager)
+        self.assertEqual(maid.dialogue_system.messages[-1][1], "喂，在干嘛")
+        count = len(maid.dialogue_system.messages)
+        maid.current_action = "idle"
+        manager.speak_proactively()  # 冷却期内：只做动作
+        self.wait_idle(manager)
+        self.assertEqual(len(maid.dialogue_system.messages), count)
+        self.assertEqual(maid.played[-1], ("talk", False))
+        manager.ask("你好")  # 回答主人不受冷却限制
+        self.wait_idle(manager)
+        self.assertEqual(len(maid.dialogue_system.messages), count + 1)
+
+    def test_walk_uses_the_pets_wander_routine(self):
+        manager, maid, _ = self.make(['{"say": "", "action": "walk"}'])
+        walked = []
+        maid._enter_wander_stage = lambda: walked.append(True)
+        manager.speak_proactively()
+        self.wait_idle(manager)
+        self.assertEqual(walked, [True])
+        self.assertEqual(maid.dialogue_system.messages, [])
+
+    def test_chat_mode_pauses_autonomous_ticks(self):
+        manager, _, client = self.make(['{"say": "", "action": "sit"}'])
+        manager._next_proactive_at = 0
+        manager.set_chat_mode(True)
+        manager._on_tick()
+        self.assertEqual(client.calls, [])
 
     def test_proactive_tick_respects_quiet_hours_and_busy_pet(self):
         manager, maid, client = self.make(['{"say": "休息一下吧", "action": "sit"}'], quiet_hours="14:00-16:00")
