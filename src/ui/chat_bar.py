@@ -77,6 +77,17 @@ class _ChatInput(QPlainTextEdit):
         self.setTabChangesFocus(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.textChanged.connect(self._fit_height)
+        self._placeholder = ""
+
+    def setPlaceholderText(self, text):
+        self._placeholder = text
+        super().setPlaceholderText(text)
+
+    def inputMethodEvent(self, event):
+        # 输入法组字（拼音）时文档仍是空的，Qt 会继续画占位文字，和拼音叠在一起；组字期间先隐藏。
+        composing = bool(event.preeditString())
+        super().setPlaceholderText("" if composing else self._placeholder)
+        super().inputMethodEvent(event)
 
     def keyPressEvent(self, event):
         key = event.key()

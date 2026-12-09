@@ -108,6 +108,24 @@ class ChatBarTests(unittest.TestCase):
         bar.submit()
         self.assertEqual(companion.asked, [])
 
+    def test_placeholder_hidden_while_ime_composing(self):
+        from PyQt6.QtGui import QInputMethodEvent
+
+        _, bar = self.make()
+        placeholder = bar.input.placeholderText()
+        QApplication.sendEvent(bar.input, QInputMethodEvent("bian'shan'gu", []))
+        self.assertEqual(bar.input.placeholderText(), "")
+        commit = QInputMethodEvent("", [])
+        commit.setCommitString("便山谷")
+        QApplication.sendEvent(bar.input, commit)
+        self.assertEqual(bar.input.toPlainText(), "便山谷")
+        self.assertEqual(bar.input.placeholderText(), placeholder)
+        # 组字后取消（清空拼音）也要恢复占位文字
+        bar.input.clear()
+        QApplication.sendEvent(bar.input, QInputMethodEvent("ni", []))
+        QApplication.sendEvent(bar.input, QInputMethodEvent("", []))
+        self.assertEqual(bar.input.placeholderText(), placeholder)
+
     def test_input_is_capped(self):
         _, bar = self.make()
         bar.input.setPlainText("啊" * MAX_INPUT_CHARS)
