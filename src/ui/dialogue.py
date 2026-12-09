@@ -5,7 +5,7 @@ import sys
 
 from PyQt6 import sip
 from PyQt6.QtCore import Qt, QTimer, QRectF
-from PyQt6.QtGui import QPainter, QColor, QPen, QPainterPath, QFont
+from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QWidget, QLabel, QVBoxLayout, QScrollArea, QApplication
 
 from src.core.numeric import bounded_float, bounded_int
@@ -16,6 +16,14 @@ from src.ui.theme.widgets import keep_on_screen
 
 DEFAULT_MESSAGE_DURATION_MS = 2000
 TYPEWRITER_INTERVAL_MS = 38
+SPEAKER = "维维美"
+SHADOW = 6
+TAIL_HEIGHT = 12
+TAIL_INSET = 30
+RADIUS = 14
+# 深色卡片上的文字颜色（与对话模式输入条一致）。
+TEXT_PRIMARY = "#F4F1EE"
+TEXT_SECONDARY = "#BDB6B3"
 
 
 def _plain_to_html(text):
@@ -24,13 +32,13 @@ def _plain_to_html(text):
 
 class SpeechBubble(QWidget):
     def __init__(self, text, target_widget, duration_ms=DEFAULT_MESSAGE_DURATION_MS, on_closed=None,
-                 reveal_text=None):
+                 reveal_text=None, speaker=SPEAKER):
         super().__init__(None)
         self.target = target_widget
         self._on_closed = on_closed
         self.ui_scale = 0.0
         self.theme = load_dialog_theme()
-        self.arrow_side = "left"
+        self.tail_x = TAIL_INSET
         self.setWindowTitle("维维美 · 对话")
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if sys.platform != "darwin":
@@ -40,16 +48,28 @@ class SpeechBubble(QWidget):
         self.setStyleSheet(BASE)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 15, 18, 29)
+        # 四周留出投影空间，底部再留出指向桌宠的尖角。
+        layout.setContentsMargins(SHADOW + 16, SHADOW + 12, SHADOW + 16, SHADOW + TAIL_HEIGHT + 12)
         layout.setSpacing(8)
-        caption = QLabel("维维美  /  VIVI", self)
-        caption.setProperty("role", "eyebrow")
-        layout.addWidget(caption)
+        # 名牌：深红小标签，写说话人或提示类别（如「待办提醒」）。
+        self.name_plate = QLabel(str(speaker)[:40], self)
+        self.name_plate.setTextFormat(Qt.TextFormat.PlainText)
+        self.name_plate.setStyleSheet(
+            f"QLabel {{ background: {P.accent}; color: white; border-radius: 9px; padding: 2px 10px;"
+            f" font-size: 12px; font-weight: 600; }}"
+        )
+        layout.addWidget(self.name_plate, 0, Qt.AlignmentFlag.AlignLeft)
         self.scroll = QScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { border: none; background: transparent; }")
+        self.scroll.setStyleSheet(
+            "QScrollArea, QScrollArea > QWidget > QWidget { border: none; background: transparent; }"
+            "QScrollBar:vertical { width: 6px; background: transparent; }"
+            "QScrollBar::handle:vertical { background: rgba(255,255,255,0.2); border-radius: 3px; }"
+            "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }"
+        )
         self.label = QLabel(text, self.scroll)
+        self.label.setStyleSheet(f"QLabel {{ color: {TEXT_PRIMARY}; background: transparent; }}")
         self.label.setTextFormat(Qt.TextFormat.RichText)
         self.label.setWordWrap(True)
         self.label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
@@ -114,16 +134,19 @@ class SpeechBubble(QWidget):
             return
         area = screen.availableGeometry()
         scale = self._menu_scale_from_maid_scale(getattr(self.target, "user_scale", 1.0))
-        width = min(int(290 * scale), max(160, area.width() - 24))
+        width = min(int(300 * scale), max(160, area.width() - 24))
         if force or scale != self.ui_scale or width != self.width():
             self.ui_scale = scale
             font = QFont(default_ui_font_family())
-            font.setPixelSize(round(13 * scale))
+            font.setPixelSize(round(14 * scale))
             self.label.setFont(font)
             self.setFixedWidth(width)
-            self.label.setFixedWidth(width - 44)
-            content_height = self.label.heightForWidth(width - 44)
-            height = min(max(108, content_height + 78), max(108, int(area.height() * 0.48)))
+            text_width = width - 2 * (SHADOW + 16) - 4
+            self.label.setFixedWidth(text_width)
+            content_height = self.label.heightForWidth(text_width)
+            chrome = 2 * SHADOW + TAIL_HEIGHT + 24 + self.name_plate.sizeHint().height() + 8
+            minimum = chrome + 24
+            height = min(max(minimum, content_height + chrome + 2), max(minimum, int(area.height() * 0.48)))
             self.setFixedHeight(height)
             self.label.setMinimumHeight(content_height)
 
@@ -132,12 +155,13 @@ class SpeechBubble(QWidget):
         menu_visible = menu is not None and not sip.isdeleted(menu) and menu.isVisible()
         offset = int(155 * scale) if menu_visible else max(48, self.target.width() // 3)
         x = anchor.x() + offset
-        self.arrow_side = "left"
         if x + self.width() > area.right():
             x = anchor.x() - offset - self.width()
-            self.arrow_side = "right"
         self.move(x, anchor.y() - self.height() - 12)
         keep_on_screen(self, anchor)
+        # 尖角对准桌宠：夹在圆角之内，被屏幕边缘推开后仍指向角色。
+        target_x = anchor.x() - self.x()
+        self.tail_x = max(TAIL_INSET, min(self.width() - TAIL_INSET, target_x))
         self.update()
 
     def update_position(self):
@@ -146,20 +170,30 @@ class SpeechBubble(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        card = QRectF(SHADOW, SHADOW, self.width() - 2 * SHADOW, self.height() - 2 * SHADOW - TAIL_HEIGHT)
         body = QPainterPath()
-        body.addRoundedRect(QRectF(1, 1, self.width() - 2, self.height() - 15), 16, 16)
+        body.addRoundedRect(card, RADIUS, RADIUS)
         tip = QPainterPath()
-        x = self.width() - 30 if self.arrow_side == "right" else 30
-        tip.moveTo(x - 7, self.height() - 16)
-        tip.lineTo(x, self.height() - 3)
-        tip.lineTo(x + 7, self.height() - 16)
+        x = float(self.tail_x)
+        tip.moveTo(x - 8, card.bottom() - 1)
+        tip.lineTo(x - 1, card.bottom() + TAIL_HEIGHT - 1)
+        tip.lineTo(x + 9, card.bottom() - 1)
         tip.closeSubpath()
-        painter.setBrush(QColor(P.surface))
+        shape = body.united(tip)
+        # 投影：向下偏移的几层半透明轮廓。
+        for spread, alpha in ((5, 14), (3, 24), (1, 36)):
+            painter.save()
+            painter.translate(0, 3)
+            painter.setPen(QPen(QColor(0, 0, 0, alpha), spread * 2))
+            painter.drawPath(shape)
+            painter.restore()
+        gradient = QLinearGradient(card.topLeft(), card.bottomLeft())
+        gradient.setColorAt(0, QColor(52, 47, 55, 248))
+        gradient.setColorAt(1, QColor(32, 29, 34, 248))
+        painter.fillPath(shape, gradient)
         outline = self.theme.get("outline_dialog_bubble") == "true"
-        painter.setPen(QPen(QColor(P.charcoal if outline else P.line), 2 if outline else 1))
-        painter.drawPath(body.united(tip))
-        painter.setPen(QPen(QColor(P.accent), 2))
-        painter.drawLine(18, 31, 44, 31)
+        painter.setPen(QPen(QColor(P.accent) if outline else QColor(255, 255, 255, 30), 1.5 if outline else 1))
+        painter.drawPath(shape)
 
     def closeEvent(self, event):
         # 隐藏顶层窗口不会自动停止 QTimer；关闭时同时停止跟随并销毁。
@@ -181,13 +215,13 @@ class DialogueSystem:
 
     def show_message(self, title, content, duration_ms=DEFAULT_MESSAGE_DURATION_MS):
         self.hide_dialogue()
-        safe_title = html.escape(str(title)[:200])
-        safe_content = _plain_to_html(str(content)[:4096])
-        text = f'<b>{safe_title}</b><br><span style="color:{P.muted}">{safe_content}</span>'
-        self._show(SpeechBubble(text, self.parent, duration_ms=duration_ms, on_closed=self._clear_bubble))
+        # 标题放进名牌，正文用次级色，和角色台词区分开。
+        text = f'<span style="color:{TEXT_SECONDARY}">{_plain_to_html(str(content)[:4096])}</span>'
+        self._show(SpeechBubble(text, self.parent, duration_ms=duration_ms, on_closed=self._clear_bubble,
+                                speaker=str(title)[:40]))
 
     def say(self, content, duration_ms=DEFAULT_MESSAGE_DURATION_MS):
-        """角色台词：不带标题、正文用主色，逐字显示。"""
+        """角色台词：名牌写维维美，正文用主色，逐字显示。"""
         self.hide_dialogue()
         content = str(content)[:4096]
         self._show(SpeechBubble(_plain_to_html(content), self.parent, duration_ms=duration_ms,
