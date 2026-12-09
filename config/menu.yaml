@@ -58,8 +58,3 @@ menus:
     开发工具:
       Codex进程:
         action: codex_status
-    AI 陪伴:
-      聊天:
-        action: ai_chat
-      设置密钥:
-        action: ai_key

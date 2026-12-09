@@ -187,7 +187,7 @@ menus:
         action_ids = {entry.action_id for entry in config.iter_entries() if entry.is_action}
         self.assertEqual(
             action_ids,
-            {"screenshot", "keyboard_control", "codex_status", "ai_chat", "ai_key"},
+            {"screenshot", "keyboard_control", "codex_status"},
         )
 
 

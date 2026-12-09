@@ -136,7 +136,8 @@ class MaidWindow(QWidget):
         self._reset_inactivity_timer()
         self.todo_reminder_manager = TodoReminderManager(self)
         self.notion_sync_manager = NotionSyncManager(self)
-        self.companion = CompanionManager(self)
+        self.companion = CompanionManager(
+            self, autonomy=str(QSettings("DigitMaid", "DigitMaid").value("ai/autonomy", "true")).lower() != "false")
 
 #--------------------------------窗口层级与菜单状态----------------------------------------
     def _keep_on_top(self):

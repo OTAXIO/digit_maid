@@ -22,8 +22,9 @@ notion_sync:
   date_property: 日期
   done_property: 完成
 
-# AI 陪伴（可选）：桌宠会聊天、偶尔主动搭话，并按语气做动作。
-# 密钥不要写在这里：右键菜单 TOOL → AI 陪伴 → 设置密钥，加密保存在本机；
+# AI 对话（可选）：桌宠会聊天、自主走动和做动作，偶尔开口，并按语气做动作。
+# 角色的性格和说话方式写在 config/agent.md（打包版可在 exe 旁放一份 agent.md 覆盖）。
+# 密钥不要写在这里：右键菜单 设置 → AI 设置 → 设置密钥，加密保存在本机；
 # 也可以用环境变量 DIGITMAID_LLM_API_KEY 提供。
 # 使用官方 anthropic SDK，任何兼容 Anthropic Messages API 的服务都可用，换服务商只改 base_url 和 model。
 # base_url 填服务商给的地址即可，末尾的 /v1 会自动去掉（SDK 自己拼 /v1/messages）。
@@ -35,13 +36,15 @@ ai:
   model: deepseek-v4-flash
   # 单次回复的最大 token 数，64–4000
   max_tokens: 400
-  # 主动搭话的平均间隔（分钟），0 表示只在聊天时说话
-  proactive_minutes: 25
-  # 这段时间内不主动搭话，可跨零点；留空表示不限制
+  # 自主行动的平均间隔（分钟），到点由模型决定做个动作或说句话；0 表示关闭自主行动
+  proactive_minutes: 12
+  # 自主开口的最短间隔（分钟），期间只做动作不说话；回答你的话不受限制
+  speak_cooldown_minutes: 45
+  # 这段时间内不自主行动，可跨零点；留空表示不限制
   quiet_hours: "23:30-08:00"
   # 是否把待办标题发给模型（用于提醒和闲聊）
   share_todos: true
-  # 追加的人设，例如称呼、口癖；可以多行
+  # 追加在 agent.md 之后的个人设定，例如称呼、口癖；可以多行
   persona: ""
 
 # 个人菜单（可选）：与 config/menu.yaml 的 menus 结构相同，启动时合并。

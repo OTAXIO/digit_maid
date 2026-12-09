@@ -13,13 +13,13 @@ python -m pip install -r requirements.txt
 python -m src
 ```
 
-右键桌宠打开菜单：APP 启动应用，TOOL 提供截图、键盘控制和 AI 陪伴，「待办」管理每日计划，「设置」调整缩放和行为。程序通过共享内存锁保持单实例。
+右键桌宠打开菜单：「对话」打开屏幕中央的输入条和她聊天，APP 启动应用，TOOL 提供截图和键盘控制，「待办」管理每日计划，「设置」调整缩放、行为和 AI。程序通过共享内存锁保持单实例。
 
 桌宠动作由 Spine 骨骼重新渲染成高清精灵图（`resource/wisdel/hd/`），在高分屏上也保持清晰，脚下带柔和阴影，换动作、缩放和转身时脚底位置不变。
 
-## AI 陪伴（可选）
+## AI 对话（可选）
 
-在 `TOOL → AI 陪伴 → 设置密钥` 填入 DeepSeek 的 API Key 后，桌宠可以聊天（`TOOL → AI 陪伴 → 聊天`），也会隔一段时间结合时间和待办主动搭话，并按语气做动作。通过官方 `anthropic` SDK 调用 Anthropic 兼容接口，换成其他服务商只需改 `config/private.yaml` 的 `ai.base_url` 和 `ai.model`。密钥只加密保存在本机，详见[使用手册](Others/docs/USER_GUIDE.md#ai-陪伴可选)。
+在 `设置 → AI 设置 → 设置密钥` 填入 DeepSeek 的 API Key 后，点菜单里的「对话」就能和她聊天；她也会自己散步、坐下、打瞌睡，偶尔结合时间和待办说一句（开口有冷却，不会话多）。角色的言行习惯写在 `config/agent.md`，可以直接修改。通过官方 `anthropic` SDK 调用 Anthropic 兼容接口，换成其他服务商只需改 `config/private.yaml` 的 `ai.base_url` 和 `ai.model`。密钥只加密保存在本机，详见[使用手册](Others/docs/USER_GUIDE.md#ai-对话可选)。
 
 - [完整中文使用手册](Others/docs/USER_GUIDE.md)：安装、操作、配置、备份与故障排查。
 - [安装包下载指南](Others/docs/DOWNLOAD_GUIDE.md)：Windows、macOS 和 Linux 的安装方式。

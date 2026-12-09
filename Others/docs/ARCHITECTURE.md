@@ -37,8 +37,10 @@ services → 操作系统边界           config → 受限 YAML 解析
 | Notion 接口与令牌 | `src/services/notion_client.py`、`notion_setup.py` | REST 请求与限速重试、属性转换、命令行向导 |
 | 本机凭据 | `src/services/secret_store.py` | Notion 令牌和 AI 密钥统一用 DPAPI／钥匙串保存，每种凭据一个 `SecretSpec` |
 | 大模型请求 | `src/services/llm_client.py` | 官方 anthropic SDK，兼容 Anthropic Messages API 的服务都可用；错误归类为中文原因 |
-| AI 人设与回复解析 | `src/domain/companion.py` | 提示词、情境描述、`{say, action}` 解析与动作白名单、对话记忆、安静时段；纯逻辑 |
-| AI 调度 | `src/ui/companion.py` | 后台线程请求、主动搭话计时、只在桌宠空闲时改动作 |
+| AI 角色设定 | `config/agent.md` | 性格、说话方式、行为习惯，原样进入系统提示词；输出协议由代码追加 |
+| AI 提示词与回复解析 | `src/domain/companion.py` | 组装提示词、情境描述、`{say, action}` 解析（say 可空）与动作白名单、对话记忆、安静时段；纯逻辑 |
+| AI 调度 | `src/ui/companion.py` | 后台线程请求、自主行动计时与开口冷却、只在桌宠空闲时改动作 |
+| 对话模式 | `src/ui/chat_bar.py` | 屏幕中央输入条与最近几轮记录；回答仍由桌宠气泡说出 |
 | 精灵图播放 | `src/ui/sprite_player.py` | 读取精灵图清单或 GIF，按帧计时；接口与 QMovie 兼容 |
 | 高清素材生成 | `Others/tools/spine_render/` | 本机渲染 Spine 骨骼并打包裁切后的精灵图，不参与运行 |
 | Notion 同步调度 | `src/ui/notion_sync.py` | 定时触发后台线程；待办面板打开时不同步，结果回到 UI 线程再写本地 |

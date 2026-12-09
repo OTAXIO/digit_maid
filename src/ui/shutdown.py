@@ -56,6 +56,8 @@ class ShutdownController(QObject):
         companion = getattr(self.maid, "companion", None)
         if companion is not None:
             companion.stop()
+        if hasattr(actions, "close_ai_chat"):
+            actions.close_ai_chat()
         self.maid.dialogue_system.hide_dialogue()
         menu = getattr(actions, "circular_menu", None)
         if menu is not None:

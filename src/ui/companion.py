@@ -46,7 +46,8 @@ class CompanionManager(QObject):
 
     CHECK_INTERVAL_MS = 60_000
 
-    def __init__(self, maid_window, *, config=None, client_factory=LLMClient, data_dir=None, clock=datetime.now):
+    def __init__(self, maid_window, *, config=None, client_factory=LLMClient, data_dir=None, clock=datetime.now,
+                 autonomy=True):
         super().__init__(maid_window)
         self.maid = maid_window
         self._client_factory = client_factory
@@ -70,6 +71,8 @@ class CompanionManager(QObject):
         self.system_prompt = build_system_prompt(load_agent_prompt(), config.get("persona", ""), self.choices)
         # 对话模式（屏幕中央输入条打开）期间暂停自主行动，避免抢话。
         self.chat_mode = False
+        # 菜单「设置 → AI 设置」里的自主行动开关；关闭后只在主人说话时回应。
+        self.autonomy = bool(autonomy)
         self._last_interaction = time.monotonic()
         self._last_spoke_at = None  # 上次自主开口的时间（monotonic）
         self._next_proactive_at = None
@@ -162,6 +165,11 @@ class CompanionManager(QObject):
         self.chat_mode = bool(enabled)
         self.note_interaction()
         if not enabled:
+            self._schedule_proactive()
+
+    def set_autonomy(self, enabled):
+        self.autonomy = bool(enabled)
+        if self.autonomy:
             self._schedule_proactive()
 
     def _set_busy(self, busy):
@@ -325,7 +333,8 @@ class CompanionManager(QObject):
         return getattr(maid, "current_action", "idle") in INTERRUPTIBLE_ACTIONS
 
     def _on_tick(self):
-        if self._next_proactive_at is None or not self.available or self._busy or self.chat_mode:
+        if (self._next_proactive_at is None or not self.available or self._busy or self.chat_mode
+                or not self.autonomy):
             return
         if time.monotonic() < self._next_proactive_at:
             return
