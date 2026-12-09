@@ -12,7 +12,7 @@ from datetime import datetime, time
 from typing import Iterable, Optional
 
 # 模型可以选择的动作，以及写进提示词的说明。键是 maid_animations.yaml 里的动作名；
-# walk 不是动画名，由 UI 层转成桌宠自带的散步流程。
+# walk 和 go_*、come 不是动画名，由 UI 层转成散步或走到指定位置。
 ACTION_CHOICES: dict[str, str] = {
     "idle": "站着，平常状态",
     "talk": "开心地比划，适合打招呼、夸奖、鼓励",
@@ -21,7 +21,11 @@ ACTION_CHOICES: dict[str, str] = {
     "sit": "坐下休息，适合闲聊、陪伴、发呆",
     "sleep": "打瞌睡，适合深夜或无聊时",
     "sweat": "流汗慌张，适合着急、提醒快到期的待办",
-    "walk": "在桌面上散步溜达，适合无聊或想换个地方",
+    "walk": "在原地附近来回溜达，适合无聊、打发时间",
+    "go_left": "朝屏幕左边走一大段再停下；主人让你往左走、或让你去旁边而你在屏幕右半边时用",
+    "go_right": "朝屏幕右边走一大段再停下；主人让你往右走、或让你去旁边而你在屏幕左半边时用",
+    "go_center": "走到屏幕中间",
+    "come": "走到主人鼠标所在的位置，主人叫你过来时用",
     "interact": "回应主人的触碰",
 }
 
@@ -59,6 +63,8 @@ class CompanionContext:
     overdue: tuple[str, ...] = ()
     idle_minutes: int = 0
     pet_action: str = "idle"
+    # 桌宠在屏幕上的横向位置描述，例如"屏幕右侧"；空串表示未知。
+    pet_position: str = ""
     # 主人关闭 share_todos 时为 False：完全不提待办，避免让模型误以为"没有待办"。
     todos_shared: bool = True
     # 距上次自主开口的分钟数；None 表示本次启动后还没开过口。
@@ -104,6 +110,8 @@ def describe_context(context: CompanionContext) -> str:
     if context.idle_minutes >= 5:
         lines.append(f"主人已经 {context.idle_minutes} 分钟没有和你互动了。")
     lines.append(f"你现在的动作：{context.pet_action}。")
+    if context.pet_position:
+        lines.append(f"你现在在{context.pet_position}。")
     return "\n".join(lines)
 
 

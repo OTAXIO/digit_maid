@@ -345,6 +345,28 @@ class CompanionManagerTests(unittest.TestCase):
         self.assertEqual(walked, [True])
         self.assertEqual(maid.dialogue_system.messages, [])
 
+    def test_go_actions_walk_to_a_real_target(self):
+        from PyQt6.QtCore import QRect
+
+        class _Screen:
+            def availableGeometry(self):
+                return QRect(0, 0, 1920, 1040)
+
+        targets = []
+        manager, maid, client = self.make(['{"say": "哼，去就去", "action": "go_left"}',
+                                      '{"say": "", "action": "go_center"}'])
+        maid.x = lambda: 1500
+        maid.width = lambda: 200
+        maid.screen = lambda: _Screen()
+        maid.walk_to = lambda x: targets.append(x) or True
+        manager.ask("去旁边")
+        self.wait_idle(manager)
+        self.assertEqual(targets, [1500 - 672])  # 屏幕宽度的 35%
+        self.assertIn("屏幕最右边", client.calls[0][-1]["content"])
+        manager.speak_proactively()
+        self.wait_idle(manager)
+        self.assertEqual(targets[-1], _Screen().availableGeometry().center().x() - 100)
+
     def test_chat_mode_pauses_autonomous_ticks(self):
         manager, _, client = self.make(['{"say": "", "action": "sit"}'])
         manager._next_proactive_at = 0
@@ -379,3 +401,38 @@ class CompanionManagerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WalkToTests(unittest.TestCase):
+    """用真实桌宠窗口验证 walk_to：走到目标后站定，而不是在原地来回走。"""
+
+    def test_maid_walks_all_the_way_and_stops(self):
+        import os
+
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PyQt6.QtWidgets import QApplication
+
+        from src.ui.maid_window import MaidWindow
+
+        app = QApplication.instance() or QApplication([])
+        with patch("src.ui.todo_reminder.load_todo_items_by_date", return_value={}), \
+             patch("src.ui.todo_panel.load_todo_items_by_date", return_value={}), \
+             patch("src.ui.todo_reminder.QTimer.singleShot"):
+            maid = MaidWindow()
+        self.addCleanup(maid.deleteLater)
+        area = maid.screen().availableGeometry()
+        maid.move(area.right() - maid.width() - 10, maid.y())
+        target = area.left() + 40
+        self.assertTrue(maid.walk_to(target))
+        self.assertEqual(maid.current_action, "move")
+        for _ in range(2000):
+            if maid._walk_goal_x is None:
+                break
+            maid._on_wander_tick()
+        app.processEvents()
+        # 换成 idle 帧时窗口按脚底居中微调几像素
+        self.assertLessEqual(abs(maid.x() - target), 10)
+        self.assertEqual(maid.current_action, "idle")
+        self.assertFalse(maid.wander_timer.isActive())
+        self.assertFalse(maid.walk_to(target))  # 已经在目标处
+        maid.inactivity_timer.stop()

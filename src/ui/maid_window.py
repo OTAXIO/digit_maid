@@ -104,6 +104,8 @@ class MaidWindow(QWidget):
         self.wander_timer = QTimer(self)
         self.wander_timer.timeout.connect(self._on_wander_tick)
         self.wander_speed = 0
+        # walk_to 的目标横坐标；为 None 时是普通散步（在起点附近来回走）。
+        self._walk_goal_x = None
 
         # 拖拽松手后若离开底边，缓慢降落到底边
         self._is_falling = False
@@ -1055,6 +1057,10 @@ class MaidWindow(QWidget):
             self.wander_timer.stop()
             return
 
+        if self._walk_goal_x is not None:
+            self._step_toward_goal()
+            return
+
         new_x = self.x() + self.wander_speed
         screen_geo = self.screen().availableGeometry()
         idle_mode = self._get_idle_mode()
@@ -1160,8 +1166,43 @@ class MaidWindow(QWidget):
         else:
             self._on_inactivity_timeout_default()
 
+    WALK_TO_SPEED = 6  # 每 50ms 的像素数，比散步快，走远路不拖沓
+
+    def walk_to(self, target_x):
+        """走到指定横坐标（窗口左边缘）后站定，用于「去左边」「过来」这类指令；返回是否出发。"""
+        if self._edge_hidden or self._keyboard_control_mode or self.is_dying:
+            return False
+        area = self.screen().availableGeometry()
+        target_x = int(max(area.left(), min(target_x, area.right() - self.width() + 1)))
+        distance = target_x - self.x()
+        if abs(distance) < 12:
+            return False
+        direction = 1 if distance > 0 else -1
+        self._walk_goal_x = target_x
+        self.wander_speed = direction * self.WALK_TO_SPEED
+        self.wander_start_x = self.x()
+        self.play_action("move", is_flipped=(direction < 0))
+        self.inactivity_stage = 1
+        # 待机计时要比路程长，否则走到一半会被切换成坐下。
+        self._start_inactivity_timer(int(abs(distance) / self.WALK_TO_SPEED * 50) + 5000)
+        self.wander_timer.start(50)
+        return True
+
+    def _step_toward_goal(self):
+        goal = self._walk_goal_x
+        new_x = self.x() + self.wander_speed
+        if (self.wander_speed > 0 and new_x >= goal) or (self.wander_speed < 0 and new_x <= goal):
+            self.move(goal, self.y())
+            self._walk_goal_x = None
+            self.wander_timer.stop()
+            self.play_action("idle")
+            self._reset_inactivity_timer()
+            return
+        self.move(new_x, self.y())
+
     def _enter_wander_stage(self):
         # 15s无互动后进入移动阶段，并开启散步定时器。
+        self._walk_goal_x = None
         direction = random.choice([-1, 1])
         self.wander_speed = direction * 2
         self.wander_start_x = self.x()

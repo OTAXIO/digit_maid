@@ -12,6 +12,7 @@ import time
 from datetime import datetime
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtGui import QCursor
 
 from src.config.base import ConfigError
 from src.config.loader import DEFAULT_AI_CONFIG, load_agent_prompt, load_ai_config
@@ -32,10 +33,13 @@ from src.services.secret_store import LLM_API_KEY, CredentialError, delete_secre
 SPEAKER = "维维美"
 # 这些动作本身就是持续状态，播完不必回到 idle；其余动作按单次播放。
 LOOPING_REPLY_ACTIONS = {"sit", "sleep"}
-# 不是动画名的选择项：walk 走桌宠自带的散步流程（播放 move 并横向移动，之后自然坐下、睡觉）。
-ACTION_ASSETS = {"walk": "move"}
+# 不是动画名的选择项都用 move 动画：walk 是桌宠自带的散步（起点附近来回走），
+# go_* 和 come 走到具体位置后站定。
+ACTION_ASSETS = {"walk": "move", "go_left": "move", "go_right": "move", "go_center": "move", "come": "move"}
+WALK_TARGET_ACTIONS = {"go_left", "go_right", "go_center", "come"}
 # 桌宠处于这些动作时才允许被 AI 改动作，避免打断走动、下落、隐藏等流程。
-INTERRUPTIBLE_ACTIONS = {"idle", "sit", "sleep", "think", "talk", "interact", "special", "sweat"}
+# move 是闲置散步，可以打断；下落、拖动、贴边隐藏另有标志位判断。
+INTERRUPTIBLE_ACTIONS = {"idle", "sit", "sleep", "think", "talk", "interact", "special", "sweat", "move"}
 
 
 class CompanionManager(QObject):
@@ -254,11 +258,56 @@ class CompanionManager(QObject):
         if action and action != "idle" and self._pet_can_act():
             if action == "walk":
                 self._start_walk()
+            elif action in WALK_TARGET_ACTIONS:
+                self._walk_to(action)
             else:
                 self.maid.play_action(action, force_loop=action in LOOPING_REPLY_ACTIONS)
         else:
             self._settle_after_thinking()
         self.reply_presented.emit(reply, from_user)
+
+    def _walk_target_x(self, action):
+        maid = self.maid
+        area = maid.screen().availableGeometry()
+        stride = max(320, int(area.width() * 0.35))
+        if action == "go_left":
+            return maid.x() - stride
+        if action == "go_right":
+            return maid.x() + stride
+        if action == "go_center":
+            return area.center().x() - maid.width() // 2
+        return QCursor.pos().x() - maid.width() // 2  # come
+
+    def _walk_to(self, action):
+        walk_to = getattr(self.maid, "walk_to", None)
+        if walk_to is None:
+            self.maid.play_action("move")
+            return
+        try:
+            started = walk_to(self._walk_target_x(action))
+        except Exception as exc:  # 取不到屏幕等情况：退回普通散步，不影响回复
+            print(f"桌宠走动失败: {exc}")
+            started = False
+        if not started:
+            self._settle_after_thinking()
+
+    def _pet_position(self):
+        maid = self.maid
+        try:
+            area = maid.screen().availableGeometry()
+            center = maid.x() + maid.width() / 2
+        except Exception:
+            return ""
+        ratio = (center - area.left()) / max(1, area.width())
+        if ratio < 0.2:
+            return "屏幕最左边"
+        if ratio < 0.4:
+            return "屏幕左侧"
+        if ratio <= 0.6:
+            return "屏幕中间"
+        if ratio <= 0.8:
+            return "屏幕右侧"
+        return "屏幕最右边"
 
     def _start_walk(self):
         start = getattr(self.maid, "_enter_wander_stage", None)
@@ -301,6 +350,7 @@ class CompanionManager(QObject):
             overdue=tuple(overdue),
             idle_minutes=int((time.monotonic() - self._last_interaction) // 60),
             pet_action=str(getattr(self.maid, "current_action", "idle")),
+            pet_position=self._pet_position(),
             todos_shared=bool(self.config.get("share_todos", True)),
             minutes_since_spoke=(None if self._last_spoke_at is None
                                  else int((time.monotonic() - self._last_spoke_at) // 60)),
@@ -341,6 +391,9 @@ class CompanionManager(QObject):
         if in_quiet_hours(self._clock(), self.config.get("quiet_hours", "")):
             return
         if getattr(self.maid.dialogue_system, "current_bubble", None) is not None or not self._pet_can_act():
+            return
+        # 正在走路时她已经"有事做"，自主行动等走完再说；主人的指令可以打断走路。
+        if getattr(self.maid, "current_action", "") == "move":
             return
         self._schedule_proactive()
         self.speak_proactively()
