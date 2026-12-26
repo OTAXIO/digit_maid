@@ -2,12 +2,14 @@
 
 从仓库根目录运行：python Others/tools/preview_ui.py
 默认输出到 Others/docs/images/vivi-*.png，可用 --output 改为临时目录。
+只预览小游戏或指令面板可分别加 --games-only 或 --commands-only。
 """
 
 import argparse
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from datetime import datetime
 
@@ -15,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from PyQt6.QtCore import QDate, Qt, QPoint, QCoreApplication, QEvent
+from PyQt6.QtCore import QDate, Qt, QPoint, QCoreApplication, QEvent, QSettings
 from PyQt6.QtGui import QFontDatabase, QFont, QPixmap, QPainter, QColor
 from PyQt6.QtWidgets import QApplication, QLabel, QToolButton, QSpinBox
 from PyQt6.QtTest import QTest
@@ -28,9 +30,68 @@ from src.input.choice_dialog import CustomChoiceDialog
 from src.input.circular_menu import CircularMenuWidget
 
 
+def capture_chat(capture, *, games, commands):
+    """从真实对话入口打开面板，使用临时设置、示例配置和空密钥。"""
+    from src.config.loader import load_ai_config
+    from src.ui.maid_window import MaidWindow
+    from src.ui.theme import chat_theme
+
+    config = load_ai_config(ROOT / "config/private.example.yaml")
+    config.update(enabled=True, share_todos=False)
+    with TemporaryDirectory() as tmp:
+        settings = QSettings(str(Path(tmp) / "preview.ini"), QSettings.Format.IniFormat)
+        with (
+            patch("src.ui.maid_window.NotionSyncManager"),
+            patch("src.ui.maid_window.TodoReminderManager"),
+            patch("src.ui.maid_window.QSettings", return_value=settings),
+            patch("src.ui.chat_bar.QSettings", return_value=settings),
+            patch("src.ui.companion.load_ai_config", return_value=config),
+            patch("src.ui.companion.load_secret", return_value=None),
+            patch.object(chat_theme, "_current", "dark" if games else "light"),
+            patch.object(chat_theme, "_settings", return_value=settings),
+        ):
+            maid = MaidWindow()
+            maid.maid_actions.open_ai_chat()
+            bar = maid.maid_actions.chat_bar
+            if games:
+                panel = bar.games
+                with patch("src.domain.pet_games.random.randint", return_value=73):
+                    panel.start_button.click()
+                panel.submit_number(50)
+                panel.submit_number(80)
+                panel.number.setText("65")
+                capture(bar, "games")
+            if commands:
+                if games:
+                    bar.close()
+                    bar.deleteLater()
+                    maid.maid_actions.chat_bar = None
+                    chat_theme.set_theme("light")
+                    maid.maid_actions.open_ai_chat()
+                    bar = maid.maid_actions.chat_bar
+                bar.command_button.click()
+                panel = bar.commands
+                panel.favorites.menu().actions()[0].trigger()
+                panel.run_button.click()
+                panel.examples["表演"].click()
+                panel.editor.deselect()
+                capture(bar, "commands")
+            bar.close()
+            bar.deleteLater()
+            maid.companion.stop()
+            maid.dialogue_system.hide_dialogue()
+            maid.shutdown_controller.finished = True
+            maid.close()
+            maid.deleteLater()
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=ROOT / "Others/docs/images")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--games-only", action="store_true", help="仅生成小游戏预览")
+    group.add_argument("--commands-only", action="store_true", help="仅生成本机指令预览")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     app = QApplication([])
@@ -49,6 +110,10 @@ def main():
         if not widget.grab().save(str(path)):
             raise RuntimeError(f"无法写入预览：{path}")
         print(f"{path}  {widget.width()}x{widget.height()}")
+
+    capture_chat(capture, games=not args.commands_only, commands=not args.games_only)
+    if args.games_only or args.commands_only:
+        return
 
     today = QDate.currentDate()
     key = today.toString("yyyy-MM-dd")

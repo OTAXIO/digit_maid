@@ -39,8 +39,13 @@ services → 操作系统边界           config → 受限 YAML 解析
 | 大模型请求 | `src/services/llm_client.py` | 官方 anthropic SDK，兼容 Anthropic Messages API 的服务都可用；错误归类为中文原因 |
 | AI 角色设定 | `config/agent.md` | 性格、说话方式、行为习惯，原样进入系统提示词；输出协议由代码追加 |
 | AI 提示词与回复解析 | `src/domain/companion.py` | 组装提示词、情境描述、`{say, action}` 解析（say 可空）与动作白名单、对话记忆、安静时段；纯逻辑 |
-| AI 调度 | `src/ui/companion.py` | 后台线程请求、自主行动计时与开口冷却、只在桌宠空闲时改动作 |
-| 对话模式 | `src/ui/chat_bar.py` | 屏幕中央输入条与最近几轮记录，可拖动并记住位置；回答仍由桌宠气泡说出 |
+| AI 调度 | `src/ui/companion.py` | 管理当前请求、对话记忆和桌宠动作，处理自主行动与开口冷却 |
+| 单轮模型请求 | `src/ui/companion_request.py` | 在后台请求模型，把涉及界面的工具交给 Qt 主线程，处理取消、进度与已执行的回执 |
+| AI 工具 | `src/domain/companion_tools.py`、`src/ui/companion_tools.py` | 声明模型可用参数、权限和主线程要求，运行时再次核对权限并调度对应服务 |
+| 本机游戏 | `src/domain/pet_games.py`、`src/ui/chat_games.py` | 模型工具和按钮共用一个 PetGames 实例。NumberRound 只在本机判定，context() 提供公开进度 |
+| 本机指令 | `src/domain/pet_commands.py`、`src/ui/chat_commands.py` | 解析一行中文指令，按权限筛选示例和常用菜单。只允许表演、游戏和计时 |
+| 表演和计时 | `src/ui/pet_activities.py`、`src/ui/chat_activities.py` | 控制表演、跟随和倒计时，提供独立于模型请求的暂停与停止按钮 |
+| 对话模式 | `src/ui/chat_bar.py`、`src/ui/chat_transcript.py` | 输入条、活动面板和窗口定位，记录区负责富文本转义、折行与滚动 |
 | 对话配色 | `src/ui/theme/chat_theme.py` | 输入条和气泡共用的深色／浅色两套配色，选择保存在 QSettings |
 | 精灵图播放 | `src/ui/sprite_player.py` | 读取精灵图清单或 GIF，按帧计时；接口与 QMovie 兼容 |
 | 高清素材生成 | `Others/tools/spine_render/` | 本机渲染 Spine 骨骼并打包裁切后的精灵图，不参与运行 |
@@ -104,10 +109,14 @@ services → 操作系统边界           config → 受限 YAML 解析
 python -m unittest discover -s tests -v
 python -m compileall -q src tests Others/tools
 python Others/tools/preview_ui.py
+python Others/tools/preview_ui.py --games-only --output build/ui-preview
+python Others/tools/preview_ui.py --commands-only --output build/ui-preview
 git diff --check
 ```
 
-预览使用真实 Qt 控件与内存样例；菜单与角色的总览图由这些控件合成，用于文档展示。脚本不会加载个人待办或启动外部应用。可用 `--output build/ui-preview` 输出到不提交的临时位置。Windows offscreen 不自动发现系统字体，所以脚本显式注册微软雅黑；Linux 可安装 Noto Sans CJK。
+预览使用真实 Qt 控件与内存样例。小游戏截图从菜单入口打开对话，使用固定题目、临时设置和空密钥。可用 `--output build/ui-preview` 输出到不提交的临时位置。Windows offscreen 不自动发现系统字体，所以脚本显式注册微软雅黑。Linux 可安装 Noto Sans CJK。
+
+修改游戏时，先用 `tests/test_pet_games.py` 核对规则，再用 `tests/test_chat_games.py` 检查按钮和键盘输入。`tests/test_companion_request.py` 覆盖停止与迟到回复，`tests/test_companion_tools.py` 包含本地 HTTP 服务与 SDK 的往返测试。取消请求不能撤销已完成的操作。新增会打开确认框的工具，应在确认返回后、实际写入前再次检查该轮是否已经取消。
 
 关键回归包括：非法 YAML/JSON、数值溢出、启动白名单、完成状态回滚、修改并完成的原子性、日期切换草稿保护、气泡生命周期、长消息滚动、菜单在四个角落与极端缩放下的间距。退出回归还会启动独立的离屏 Qt 进程，验证待办／提醒窗口防误关闭、下落、嵌套菜单、系统关闭及动画卡住时事件循环确实结束，而非只检查 `quit()` 被调用。
 

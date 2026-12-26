@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 from typing import Any, Callable, Optional, Sequence
 
 _anthropic = None
@@ -89,13 +90,17 @@ class LLMClient:
             self._client = anthropic.Anthropic(**self._client_options, max_retries=1)
         return self._client
 
-    def _create(self, system, messages, *, tools=None, max_tokens=None):
+    def _create(self, system, messages, *, tools=None, max_tokens=None, cancelled=None):
         options: dict[str, Any] = {}
         if self._send_thinking:
             options["thinking"] = {"type": "disabled"}
         if tools and self._supports_tools:
             options["tools"] = list(tools)
-        return self._sdk_client().messages.create(
+        client = self._sdk_client()
+        # 首次加载 SDK、工具执行和兼容性重试之间都可能收到停止请求。
+        if cancelled and cancelled():
+            raise CancelledError
+        return client.messages.create(
             model=self.model,
             max_tokens=max_tokens or self.max_tokens,
             system=system,
@@ -103,29 +108,27 @@ class LLMClient:
             **options,
         )
 
-    def _call_with_fallback(self, system, messages, *, tools=None, max_tokens=None):
+    def _call_with_fallback(self, system, messages, *, tools=None, max_tokens=None, cancelled=None):
         try:
-            try:
-                return self._create(system, messages, tools=tools, max_tokens=max_tokens)
-            except Exception as exc:
-                sdk = _sdk()
-                is_bad_request = sdk is not None and isinstance(exc, sdk.BadRequestError)
-                if not is_bad_request:
+            # 每次只去掉一个不兼容的参数，最多降级两次。
+            while True:
+                try:
+                    return self._create(system, messages, tools=tools, max_tokens=max_tokens, cancelled=cancelled)
+                except CancelledError:
                     raise
-                if self._send_thinking:
-                    self._send_thinking = False
-                    try:
-                        return self._create(system, messages, tools=tools, max_tokens=max_tokens)
-                    except Exception as retry_exc:
-                        if not (tools and self._supports_tools and isinstance(retry_exc, sdk.BadRequestError)):
-                            raise
+                except Exception as exc:
+                    if cancelled and cancelled():
+                        raise CancelledError from None
+                    sdk = _sdk()
+                    if sdk is None or not isinstance(exc, sdk.BadRequestError):
+                        raise
+                    if self._send_thinking:
+                        self._send_thinking = False
+                    elif tools and self._supports_tools:
                         self._supports_tools = False
-                        return self._create(system, messages, tools=None, max_tokens=max_tokens)
-                if tools and self._supports_tools:
-                    self._supports_tools = False
-                    return self._create(system, messages, tools=None, max_tokens=max_tokens)
-                raise
-        except LLMError:
+                    else:
+                        raise
+        except (LLMError, CancelledError):
             raise
         except Exception as exc:  # SDK 与网络层的所有异常统一转成可展示的原因
             raise LLMError(_describe_error(exc)) from None
@@ -170,8 +173,8 @@ class LLMClient:
                     serialized.append({"type": "tool_use", "id": call_id, "name": name, "input": args})
         return serialized
 
-    def complete(self, system: str, messages: list[dict[str, Any]]) -> str:
-        response = self._call_with_fallback(system, messages)
+    def complete(self, system: str, messages: list[dict[str, Any]], *, cancelled=None) -> str:
+        response = self._call_with_fallback(system, messages, cancelled=cancelled)
         text = self._extract_text(response)
         if not text:
             raise LLMError("模型没有返回文字内容")
@@ -187,13 +190,14 @@ class LLMClient:
         max_rounds: int = 5,
         on_tool_start: Optional[Callable[[str, dict[str, Any]], None]] = None,
         on_tool_done: Optional[Callable[[str, bool, str], None]] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """执行带工具调用的多轮对话；返回 (最终回复文本, 工具执行回执列表)。
 
         execute_tool(name, args) 返回 (ok, short_summary, tool_result_content)。
         """
         if not tools or not self._supports_tools:
-            return self.complete(system, messages), []
+            return self.complete(system, messages, cancelled=cancelled), []
 
         # 工具调用与搜索总结需要更大的输出空间，保底 1024 token。
         effective_max_tokens = max(self.max_tokens, 1024)
@@ -204,8 +208,10 @@ class LLMClient:
         for round_index in range(rounds + 1):
             round_tools = tools if (round_index < rounds and self._supports_tools) else None
             response = self._call_with_fallback(
-                system, working_messages, tools=round_tools, max_tokens=effective_max_tokens
+                system, working_messages, tools=round_tools, max_tokens=effective_max_tokens, cancelled=cancelled
             )
+            if cancelled and cancelled():
+                raise CancelledError
             tool_uses = self._extract_tool_uses(response) if round_tools else []
             if not tool_uses:
                 text = self._extract_text(response)
@@ -226,6 +232,8 @@ class LLMClient:
                     on_tool_start(name, args)
                 try:
                     ok, summary, content = execute_tool(name, args)
+                except CancelledError:
+                    raise
                 except Exception as exc:
                     ok, summary, content = False, f"{name} 执行失败", f"工具执行异常：{type(exc).__name__}"
                 events.append({"tool": name, "ok": bool(ok), "summary": str(summary)})

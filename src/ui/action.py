@@ -252,13 +252,12 @@ class MaidActions:
         if companion is None:
             self.dialogue.show_message("对话", "AI 对话没有初始化。", duration_ms=4000)
             return False
-        if not companion.available and companion.config.get("enabled") and companion.status == "未设置密钥":
-            # 第一次使用：先引导填写密钥，填好后直接进入对话。
-            self.configure_ai_key()
         bar = getattr(self, "chat_bar", None)
         if bar is None:
             bar = self.chat_bar = ChatBar(companion, anchor_widget=self.parent)
         bar.open()
+        if not companion.available and bar.command_button is not None and not bar.command_button.isChecked():
+            (bar.game_button or bar.command_button).setChecked(True)
         return True
 
     def close_ai_chat(self):
