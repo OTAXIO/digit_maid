@@ -1,0 +1,27 @@
+name: 问题反馈
+description: 桌宠出现异常、崩溃或与预期不符
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 期望的行为和实际看到的行为
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: "1. 右键桌宠打开菜单\n2. ..."
+  - type: input
+    id: version
+    attributes:
+      label: 版本与系统
+      placeholder: "dmaid_wisdel_v2.3.exe / Windows 11"
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志
+      description: '%APPDATA%\dmaid_wisdel_v2\ 下的日志片段；请先删掉令牌等个人信息'
+      render: text

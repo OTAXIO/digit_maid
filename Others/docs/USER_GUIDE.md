@@ -13,7 +13,7 @@
 python -m pip install -r requirements.txt
 ```
 
-当前唯一运行依赖是 PyQt6。项目内置了只支持映射、标量和标量列表的受限 YAML 解析器，因此不再要求安装 PyYAML，也不会执行 YAML 标签、引用或 Python 对象构造器。
+桌宠界面使用 PyQt6，AI 对话使用 `anthropic` SDK。项目内置了只支持映射、标量和标量列表的受限 YAML 解析器，因此不再要求安装 PyYAML，也不会执行 YAML 标签、引用或 Python 对象构造器。
 
 ## 运行
 
@@ -84,6 +84,53 @@ python src/core/run.py
 - 两边同时改了同一条时，以最后修改的一方为准。
 - Notion 中没有日期的页面不参与同步；把已同步页面的日期清空，相当于在桌宠里删除这条待办。
 - 网络失败只提示一次，之后会自动重试，不影响本地使用。同步记录保存在 `notion_sync_state.json`（与 `todo_items.json` 在同一目录），删除它后会按内容重新关联，不会产生重复事项。
+
+### AI 对话（可选）
+
+桌宠可以接入大模型聊天和自主行动，默认使用 DeepSeek。
+
+1. **准备密钥**：在 DeepSeek 开放平台创建 API Key。
+2. **保存密钥**：右键桌宠，`设置 → AI 设置 → 设置密钥`，粘贴后点「保存」。密钥只保存在本机（Windows 用 DPAPI 加密，其他平台用系统钥匙串，需要 `pip install keyring`），也可以用环境变量 `DIGITMAID_LLM_API_KEY` 提供；同一个窗口里的「删除已保存」可以清除。
+3. **对话模式**：点菜单最前面的「对话」，屏幕中央会出现长条输入框。Enter 发送、Shift+Enter 换行、Esc 或 × 退出；桌宠先托腮思考，再在头顶气泡里逐字说出回复并做动作，输入框上方保留最近几轮记录。按住卡片空白处可以拖动，位置会记住，双击空白处回到屏幕中央；右上角的太阳／月亮按钮一键切换深色和浅色，头顶气泡同步换色。点击气泡可以立即显示全文，再点一次关闭。对话模式打开期间她不会自己行动。你让她「去左边」「去旁边」「过来」「回中间」时，她会真的走到那个位置再停下。
+4. **自主行动**：平均每 12 分钟（有随机浮动）由模型结合时间、待办和你多久没理她，决定散步、坐下、打瞌睡或做个表情，大多数时候不说话；自主开口至少间隔 45 分钟，回答你的话不受限制。23:30–08:00 安静时段、桌宠被拖动或菜单、待办面板打开时不行动。`设置 → AI 设置` 里可以随时关闭或重新开启，也能查看连接状态。
+5. **角色设定**：性格、说话方式和行为习惯写在 `config/agent.md`，可以直接修改；打包版在 exe 旁边放一份 `agent.md` 即可覆盖内置设定。输出格式和动作清单由程序追加，改设定不会影响解析。
+
+#### 和维维美一起玩
+
+维维美沿用愚人节「绝对主角」的形象，默认称呼你「博士」。想换称呼可以在 `ai.persona` 里写「叫我队长」。试着说「给我发个炸毛的表情」或者「我赢了三把，你还敢来吗？」。
+
+对话气泡和聊天记录会显示同一张贴纸。6 张静态图片来自 [PRTS「表情套组」中的维维美](https://prts.wiki/w/表情套组#特殊获取)，对应「维维美的照片集」，顺序保存在 `resource/wisdel/stickers/vivi-1.png` 到 `vivi-6.png`。游戏美术归原权利方所有。大笑、得意、炸毛、震惊、轻哼、冒汗是本项目给模型使用的选图提示。模型只需给出表情代号，桌宠只读取本地套组。自动搭话和系统提醒不附图。
+
+选择支持工具调用的模型和接口。点输入框上方的玩法按钮会填入示例，你可以改好再发送。执行后看对话记录里的 ✓ 或 × 就能知道工具是否成功。若只有口头回复，请检查工具权限和接口是否支持工具调用。
+
+| 可以这样说 | 实际效果 | `ai.tools` 开关 |
+| --- | --- | --- |
+| 走到中间，转身、欢呼，再坐下 | 按顺序做 1～8 个动作，走到位再继续，演完回到待机 | `performance` |
+| 跟着我的鼠标跑 30 秒 | 在当前屏幕横向跟随 1～120 秒，默认 20 秒。鼠标位置仅用于本机移动 | `performance` |
+| 陪我猜拳，我出布 | 本机随机出拳，记录本次启动以来的胜负和平局 | `games` |
+| 掷两枚二十面骰子 / 抛个硬币 / 从拉面、盖饭、饺子中抽一个 | 本机随机抽取。支持 1～10 枚 2～100 面骰子，抽签可给 2～20 个选项 | `games` |
+| 专注 25 分钟，到点提醒我起来走走 | 同时保留一个 1 秒到 3 小时的倒计时。计时中暂停 AI 自主搭话，到点显示提醒气泡 | `focus_timer` |
+
+点击桌宠或对话框里的停止按钮可立即停止表演或跟随。对话框显示进度，也能直接暂停、继续或取消计时。这些按钮在本机生效。关闭对话框后计时继续，退出桌宠则清空计时和战绩。长期提醒请用待办。
+
+#### 配置
+
+在 `config/private.yaml` 的 `ai` 段调整行为，参考 `config/private.example.yaml`。把不需要的开关改为 `false` 并重启桌宠，对应工具和玩法入口会一起关闭。
+
+| 字段 | 作用 | 默认 |
+| --- | --- | --- |
+| `enabled` | 写 `false` 彻底关闭，不发任何请求 | `true`（保存密钥后生效） |
+| `base_url` / `model` | 接口地址与模型名，换服务商只改这两项；远程地址必须是 https | DeepSeek、`deepseek-v4-flash` |
+| `proactive_minutes` | 自主行动的平均间隔，`0` 表示关闭自主行动 | 12 |
+| `speak_cooldown_minutes` | 自主开口的最短间隔，期间只做动作；`0` 表示不限制 | 45 |
+| `quiet_hours` | 不自主行动的时段，可跨零点，留空表示不限制 | `23:30-08:00` |
+| `share_todos` | 是否把待办标题发给模型 | `true` |
+| `persona` | 追加在 `agent.md` 之后的个人设定，例如称呼、口癖 | 空 |
+| `stickers` | 允许对话回复附带维维美表情。设为 `false` 不影响桌宠动作 | `true` |
+| `tools.*` | `web_search`、`todo_read`、`todo_write`、`todo_delete`、`confirm_todo_delete`、`open_app`、`screenshot`、`performance`、`games`、`focus_timer` | 均为 `true` |
+| `web_search.*` | 免 Key 搜索配置：`provider`（`auto` 优先 Bing 回退 DuckDuckGo）、`max_results`、`timeout_seconds` | `auto` / 5 / 12 |
+
+每次请求会把当前时间、今天未完成和已过期的待办标题、最近几轮对话和工具回执发给所配置的模型服务。`share_todos: false` 会关闭待办标题共享和所有待办工具。**仅在主人主动对话时**开放已启用的工具，包括上述玩法、联网搜索、读网页、日程增删改查、启动菜单里已配置的应用和截屏。删除日程前默认弹窗确认，后台自主行动不会调用任何工具。
 
 ### Codex 状态桥接
 
@@ -170,16 +217,18 @@ menus:
 
 ### 修改动画
 
-动画素材必须位于仓库的 `resource/` 目录内，动作文件必须为不含路径分隔符的 `.gif` 文件名：
+动作优先使用 `sprite_dir` 下 Spine 渲染的高清精灵图（写动作名，不带扩展名），也可以写 `base_dir` 里的 `.gif` 文件名作为补充。两类素材都必须位于仓库的 `resource/` 目录内；逗号分隔多个素材时每次随机选一个：
 
 ```yaml
+sprite_dir: resource/wisdel/hd
 base_dir: resource/wisdel/皮肤素材/可用素材
 fall_mode: smooth
 idle_mode: default
 
 actions:
-  idle: relax.gif
-  special: special0.gif, special1.gif
+  idle: idle, idle, smile
+  special: special, cheer, angry, shout
+  hide: hide.gif
 
 loops:
   idle: true
@@ -187,6 +236,8 @@ loops:
 ```
 
 用户在界面中修改的下落、待机和缩放设置会通过 `QSettings` 保存，并优先于配置文件默认值。
+
+新增或修改高清动作：编辑 `Others/tools/spine_render/wisdel_build.json`（选择 Spine 动画、表情、帧率和缩放），再运行 `Others/tools/spine_render/render_spine.py render` 重新生成 `resource/wisdel/hd/`。渲染需要本机浏览器和 spine-ts 3.8 运行库（只在本机下载，不提交到仓库），以及 `pip install pillow`。
 
 ## 界面风格与自定义
 

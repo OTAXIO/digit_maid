@@ -53,6 +53,11 @@ class ShutdownController(QObject):
         sync_manager = getattr(self.maid, "notion_sync_manager", None)
         if sync_manager is not None:
             sync_manager.stop()
+        companion = getattr(self.maid, "companion", None)
+        if companion is not None:
+            companion.stop()
+        if hasattr(actions, "close_ai_chat"):
+            actions.close_ai_chat()
         self.maid.dialogue_system.hide_dialogue()
         menu = getattr(actions, "circular_menu", None)
         if menu is not None:

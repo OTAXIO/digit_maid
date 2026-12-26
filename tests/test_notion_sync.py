@@ -1,10 +1,12 @@
 import io
+import os
 import sys
 import tempfile
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from src.config.loader import load_notion_sync_config
 from src.domain.todo_sync import RemoteTask, SyncTask, apply_local_ops, flatten_local_items, plan_sync
@@ -252,15 +254,17 @@ class ConfigTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == "win32", "DPAPI 仅在 Windows 可用")
 class CredentialTests(unittest.TestCase):
     def test_dpapi_round_trip_never_stores_plaintext(self):
-        from src.services import notion_credentials as credentials
+        from src.services import secret_store
 
-        with tempfile.TemporaryDirectory() as folder:
-            credentials.save_token(folder, "ntn_example_token")
-            raw = (Path(folder) / credentials.TOKEN_FILENAME).read_bytes()
-            self.assertNotIn(b"ntn_example_token", raw)
-            self.assertEqual(credentials.load_token(folder), "ntn_example_token")
-            credentials.delete_token(folder)
-            self.assertIsNone(credentials.load_token(folder))
+        for spec, value in ((secret_store.NOTION_TOKEN, "ntn_example_token"),
+                            (secret_store.LLM_API_KEY, "sk-example-key")):
+            with self.subTest(spec=spec.label), tempfile.TemporaryDirectory() as folder,                     patch.dict(os.environ, {spec.env_var: ""}):
+                secret_store.save_secret(folder, spec, value)
+                raw = (Path(folder) / spec.filename).read_bytes()
+                self.assertNotIn(value.encode(), raw)
+                self.assertEqual(secret_store.load_secret(folder, spec), value)
+                secret_store.delete_secret(folder, spec)
+                self.assertIsNone(secret_store.load_secret(folder, spec))
 
 
 if __name__ == "__main__":

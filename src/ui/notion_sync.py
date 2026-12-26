@@ -15,7 +15,7 @@ from src.function.notion_sync import (
 )
 from src.function.todo_store import _get_app_data_dir, load_todo_items_by_date
 from src.services.notion_client import NotionClient, NotionError, TodoPropertyMapper
-from src.services.notion_credentials import ENV_VAR, load_token
+from src.services.secret_store import NOTION_TOKEN, load_secret
 
 
 class NotionSyncManager(QObject):
@@ -39,11 +39,11 @@ class NotionSyncManager(QObject):
         self.enabled = bool(config.get("enabled"))
         if not self.enabled:
             return
-        token = token or load_token(_get_app_data_dir())
+        token = token or load_secret(_get_app_data_dir(), NOTION_TOKEN)
         if not token:
             self.enabled = False
             self.last_status = "缺少令牌"
-            print(f"Notion 同步已开启但未找到令牌：运行 python -m src.services.notion_setup，或设置环境变量 {ENV_VAR}")
+            print(f"Notion 同步已开启但未找到令牌：运行 python -m src.services.notion_setup，或设置环境变量 {NOTION_TOKEN.env_var}")
             return
         self._client = client_factory(token)
         self._mapper = TodoPropertyMapper(config["title_property"], config["date_property"], config["done_property"])

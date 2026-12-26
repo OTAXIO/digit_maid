@@ -1,26 +1,23 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(SPECPATH).resolve().parents[2]
+sys.path.insert(0, str(Path(SPECPATH).resolve().parent))
+from runtime_resources import RUNTIME_EXCLUDES, runtime_datas  # noqa: E402  共用的打包清单
 
 a = Analysis(
     [str(REPO_ROOT / 'src' / 'core' / 'run.py')],
     pathex=[str(REPO_ROOT)],
     binaries=[],
-    datas=[
-        (str(REPO_ROOT / 'resource'), 'resource'),
-    ] + [
-        # 逐个打包配置文件；本地的 private.yaml 含个人信息，绝不打进安装包。
-        (str(path), 'config') for path in sorted((REPO_ROOT / 'config').iterdir())
-        if path.is_file() and path.name != 'private.yaml'
-    ],
+    datas=runtime_datas(REPO_ROOT),
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=RUNTIME_EXCLUDES,
     noarchive=False,
     optimize=0,
 )

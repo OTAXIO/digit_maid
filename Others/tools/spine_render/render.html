@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Spine 帧渲染</title>
+<style>
+  body { margin: 16px; font: 13px/1.5 "Microsoft YaHei", sans-serif; background: #8a8f98; color: #111; }
+  canvas { display: block; margin-top: 8px; background: transparent; }
+  #status { font-weight: bold; }
+</style>
+</head>
+<body>
+<div id="status">加载中…</div>
+<pre id="log"></pre>
+<!-- spine-ts 3.8 运行库由 render_spine.py 从 --runtime 指定的本地文件提供，不随仓库分发。 -->
+<script src="/vendor/spine-webgl.js"></script>
+<script>
+"use strict";
+
+const statusEl = document.getElementById("status");
+const logEl = document.getElementById("log");
+const log = (message) => { logEl.textContent += message + "\n"; };
+const setStatus = (message) => { statusEl.textContent = message; };
+
+async function post(path, body, headers = {}) {
+  const response = await fetch(path, { method: "POST", body, headers });
+  if (!response.ok) {
+    throw new Error(`${path} -> HTTP ${response.status}`);
+  }
+}
+
+function waitForAssets(assets) {
+  return new Promise((resolve, reject) => {
+    const poll = () => {
+      if (assets.hasErrors()) {
+        reject(new Error(JSON.stringify(assets.getErrors())));
+      } else if (assets.isLoadingComplete()) {
+        resolve();
+      } else {
+        setTimeout(poll, 30);
+      }
+    };
+    poll();
+  });
+}
+
+// 把骨骼摆到动画 animation 的第 time 秒；每帧都从初始姿势重算，避免帧之间残留状态。
+// overrides 形如 {"F_Face1": "F_Face3"}，在动画之后强制替换插槽贴片（值为 null 表示隐藏），用来做表情变体。
+function pose(skeleton, animation, time, overrides) {
+  skeleton.setToSetupPose();
+  animation.apply(skeleton, time, time, false, [], 1, spine.MixBlend.setup, spine.MixDirection.mixIn);
+  for (const [slotName, attachmentName] of Object.entries(overrides || {})) {
+    skeleton.setAttachment(slotName, attachmentName);
+  }
+  skeleton.updateWorldTransform();
+}
+
+function frameCount(animation, fps, item) {
+  fps = item.fps || fps;
+  const exact = animation.duration * fps / (item.speed || 1);
+  // 循环动画的最后一帧等于第一帧，不重复导出；单次动画保留收尾姿势。
+  const count = Math.max(1, item.loop ? Math.round(exact) : Math.floor(exact + 1e-6) + 1);
+  return item.max_frames ? Math.min(count, item.max_frames) : count;
+}
+
+// 第 i 帧对应的动画时间；speed 可加快/放慢原动作。
+function frameTime(item, fps, i) {
+  return (i / (item.fps || fps)) * (item.speed || 1);
+}
+
+async function main() {
+  const job = await (await fetch("/job.json")).json();
+  const canvas = document.createElement("canvas");
+  canvas.width = 16;
+  canvas.height = 16;
+  document.body.appendChild(canvas);
+
+  // premultipliedAlpha=false：读回的像素就是缓冲区里的预乘值，由 Python 端负责还原直通 alpha。
+  const context = new spine.webgl.ManagedWebGLRenderingContext(canvas, {
+    alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true, antialias: true,
+  });
+  const gl = context.gl;
+  const assets = new spine.webgl.AssetManager(context, "/asset/");
+  assets.loadBinary(job.skel);
+  assets.loadTextureAtlas(job.atlas);
+  await waitForAssets(assets);
+
+  const atlas = assets.get(job.atlas);
+  const binary = new spine.SkeletonBinary(new spine.AtlasAttachmentLoader(atlas));
+  const data = binary.readSkeletonData(assets.get(job.skel));
+  const skeleton = new spine.Skeleton(data);
+
+  if (job.mode === "info") {
+    const info = {
+      version: data.version,
+      width: data.width, height: data.height, x: data.x, y: data.y,
+      skins: data.skins.map((skin) => skin.name),
+      animations: data.animations.map((animation) => ({ name: animation.name, duration: animation.duration })),
+      // 每个插槽的初始贴片和皮肤里可换的贴片，用来给动作叠加表情等覆盖。
+      slots: data.slots.map((slot) => ({
+        name: slot.name,
+        setup: slot.attachmentName,
+        options: (data.defaultSkin.getAttachments()
+          .filter((entry) => entry.slotIndex === slot.index)
+          .map((entry) => entry.name)),
+      })).filter((slot) => slot.options.length > 1 || /emo|face|eye|mouth|head/i.test(slot.name)),
+    };
+    await post("/info", JSON.stringify(info), { "Content-Type": "application/json" });
+    setStatus("信息已导出");
+    return;
+  }
+
+  const offset = new spine.Vector2();
+  const size = new spine.Vector2();
+  const plans = [];
+  let globalMinY = 0;
+  for (const item of job.animations) {
+    const animation = data.findAnimation(item.source);
+    if (!animation) {
+      throw new Error(`骨骼里没有动画 ${item.source}`);
+    }
+    const count = frameCount(animation, job.fps, item);
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < count; i++) {
+      pose(skeleton, animation, frameTime(item, job.fps, i), item.overrides);
+      skeleton.getBounds(offset, size, []);
+      minX = Math.min(minX, offset.x);
+      minY = Math.min(minY, offset.y);
+      maxX = Math.max(maxX, offset.x + size.x);
+      maxY = Math.max(maxY, offset.y + size.y);
+    }
+    globalMinY = Math.min(globalMinY, minY);
+    plans.push({ item, animation, count, minX, maxX, maxY });
+  }
+
+  // 所有动作共用同一条地面线：窗口底边到脚底的距离恒定，切换动作时角色不会上下跳。
+  const pad = job.padding;
+  const bottom = Math.floor(globalMinY) - pad;
+  const meta = [];
+  for (const plan of plans) {
+    // 每个动作可单独指定渲染倍率（长动作用低倍率省内存），播放器按 scale 换算回统一的显示尺寸。
+    const scale = (plan.item.scale || job.scale) * job.supersample;
+    const left = Math.floor(plan.minX) - pad;
+    const right = Math.ceil(plan.maxX) + pad;
+    const top = Math.ceil(plan.maxY) + pad;
+    // 宽高取 supersample 的整数倍，Python 端缩小时不会产生半像素偏移。
+    const ss = job.supersample;
+    const width = Math.ceil((right - left) * scale / ss) * ss;
+    const height = Math.ceil((top - bottom) * scale / ss) * ss;
+    canvas.width = width;
+    canvas.height = height;
+
+    const shader = spine.webgl.Shader.newTwoColoredTextured(context);
+    const batcher = new spine.webgl.PolygonBatcher(context);
+    const renderer = new spine.webgl.SkeletonRenderer(context);
+    renderer.premultipliedAlpha = job.premultiplied_alpha;
+    const mvp = new spine.webgl.Matrix4();
+    mvp.ortho2d(left, bottom, width / scale, height / scale);
+
+    setStatus(`渲染 ${plan.item.name}（${plan.count} 帧，${width}×${height}）`);
+    const pixels = new Uint8Array(width * height * 4);
+    for (let i = 0; i < plan.count; i++) {
+      pose(skeleton, plan.animation, frameTime(plan.item, job.fps, i), plan.item.overrides);
+      gl.viewport(0, 0, width, height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      shader.bind();
+      shader.setUniformi(spine.webgl.Shader.SAMPLER, 0);
+      shader.setUniform4x4f(spine.webgl.Shader.MVP_MATRIX, mvp.values);
+      batcher.begin(shader);
+      renderer.draw(batcher, skeleton);
+      batcher.end();
+      shader.unbind();
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      await post(
+        `/frame?anim=${encodeURIComponent(plan.item.name)}&i=${i}&w=${width}&h=${height}`,
+        pixels,
+        { "Content-Type": "application/octet-stream" },
+      );
+    }
+    shader.dispose();
+    batcher.dispose();
+    meta.push({
+      name: plan.item.name,
+      source: plan.item.source,
+      loop: plan.item.loop,
+      frames: plan.count,
+      fps: plan.item.fps || job.fps,
+      scale: plan.item.scale || job.scale,
+      // 以下都是超采样前的像素坐标；anchor 是骨骼原点（脚底中心）在画布中的位置。
+      anchor_x: (0 - left) * scale,
+      anchor_y: (top - 0) * scale,
+    });
+    log(`${plan.item.name}: ${plan.count} 帧`);
+  }
+  await post("/done", JSON.stringify({ fps: job.fps, animations: meta }), { "Content-Type": "application/json" });
+  setStatus("全部完成");
+}
+
+main().catch((error) => {
+  setStatus("失败");
+  log(String(error && error.stack || error));
+  post("/fail", String(error && error.stack || error)).catch(() => {});
+});
+</script>
+</body>
+</html>

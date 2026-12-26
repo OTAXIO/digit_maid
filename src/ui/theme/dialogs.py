@@ -65,3 +65,32 @@ class ThemedDialog(QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         keep_on_screen(self)
+
+
+class ConfirmActionDialog(ThemedDialog):
+    """用于高风险 AI 操作（如删除日程）前的模态确认弹窗。"""
+
+    def __init__(self, title, description, *, confirm_text="确认", cancel_text="取消", parent=None):
+        super().__init__(title, description, parent)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        self.confirmed = False
+        self.add_action(cancel_text, self.reject)
+        self.add_action(confirm_text, self._on_confirm, primary=True)
+        self.finish_layout()
+
+    def _on_confirm(self):
+        self.confirmed = True
+        self.accept()
+
+
+def ask_confirmation(parent, title, description, *, confirm_text="确认", cancel_text="取消") -> bool:
+    """弹窗请用户明确确认；关闭窗口或按 Esc 均返回 False。"""
+    dialog = ConfirmActionDialog(
+        title,
+        description,
+        confirm_text=confirm_text,
+        cancel_text=cancel_text,
+        parent=parent,
+    )
+    dialog.exec()
+    return bool(dialog.confirmed)

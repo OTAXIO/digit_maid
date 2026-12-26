@@ -1,26 +1,37 @@
-"""Notion 令牌只保存在本机：优先环境变量，其次系统加密存储，绝不写入仓库配置。
+"""令牌和 API Key 只保存在本机：优先环境变量，其次系统加密存储，绝不写入仓库配置。
 
 Windows 使用当前用户的 DPAPI 加密后存放在应用数据目录；其他平台在安装了 keyring 时使用系统钥匙串。
+每种凭据用一个 SecretSpec 描述，新增凭据只需再声明一个常量。
 """
 
 import base64
 import ctypes
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
-ENV_VAR = "DIGITMAID_NOTION_TOKEN"
 KEYRING_SERVICE = "DigitMaid"
-KEYRING_USER = "notion-token"
-TOKEN_FILENAME = "notion_token.dpapi"
+
+
+@dataclass(frozen=True)
+class SecretSpec:
+    env_var: str
+    keyring_user: str
+    filename: str
+    label: str
+
+
+NOTION_TOKEN = SecretSpec("DIGITMAID_NOTION_TOKEN", "notion-token", "notion_token.dpapi", "Notion 令牌")
+LLM_API_KEY = SecretSpec("DIGITMAID_LLM_API_KEY", "llm-api-key", "llm_api_key.dpapi", "AI 接口密钥")
 
 
 class CredentialError(RuntimeError):
     pass
 
 
-def _token_file(data_dir):
-    return Path(data_dir) / TOKEN_FILENAME
+def _secret_file(data_dir, spec):
+    return Path(data_dir) / spec.filename
 
 
 if sys.platform == "win32":
@@ -50,12 +61,12 @@ def _keyring():
     return keyring
 
 
-def load_token(data_dir):
-    token = os.environ.get(ENV_VAR, "").strip()
-    if token:
-        return token
+def load_secret(data_dir, spec):
+    value = os.environ.get(spec.env_var, "").strip()
+    if value:
+        return value
     if sys.platform == "win32":
-        path = _token_file(data_dir)
+        path = _secret_file(data_dir, spec)
         if path.is_file():
             try:
                 return _dpapi(base64.b64decode(path.read_bytes()), protect=False).decode("utf-8")
@@ -65,35 +76,35 @@ def load_token(data_dir):
     keyring = _keyring()
     if keyring is not None:
         try:
-            return keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
+            return keyring.get_password(KEYRING_SERVICE, spec.keyring_user)
         except Exception:  # 钥匙串后端缺失时按未配置处理
             return None
     return None
 
 
-def save_token(data_dir, token):
-    token = token.strip()
-    if not token:
-        raise CredentialError("令牌不能为空")
+def save_secret(data_dir, spec, value):
+    value = value.strip()
+    if not value:
+        raise CredentialError(f"{spec.label}不能为空")
     if sys.platform == "win32":
-        path = _token_file(data_dir)
+        path = _secret_file(data_dir, spec)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(base64.b64encode(_dpapi(token.encode("utf-8"), protect=True)))
+        path.write_bytes(base64.b64encode(_dpapi(value.encode("utf-8"), protect=True)))
         return str(path)
     keyring = _keyring()
     if keyring is None:
-        raise CredentialError(f"当前平台需要 `pip install keyring`，或改用环境变量 {ENV_VAR}")
-    keyring.set_password(KEYRING_SERVICE, KEYRING_USER, token)
+        raise CredentialError(f"当前平台需要 `pip install keyring`，或改用环境变量 {spec.env_var}")
+    keyring.set_password(KEYRING_SERVICE, spec.keyring_user, value)
     return "系统钥匙串"
 
 
-def delete_token(data_dir):
+def delete_secret(data_dir, spec):
     if sys.platform == "win32":
-        _token_file(data_dir).unlink(missing_ok=True)
+        _secret_file(data_dir, spec).unlink(missing_ok=True)
         return
     keyring = _keyring()
     if keyring is not None:
         try:
-            keyring.delete_password(KEYRING_SERVICE, KEYRING_USER)
+            keyring.delete_password(KEYRING_SERVICE, spec.keyring_user)
         except Exception:
             pass

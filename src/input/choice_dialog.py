@@ -1,6 +1,5 @@
 """截图保存位置选择。返回值保持 desktop/default/none，供系统服务调用。"""
 
-from src.ui.theme import load_dialog_theme  # 兼容旧扩展的导入入口。
 from src.ui.theme.dialogs import ThemedDialog
 
 
