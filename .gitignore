@@ -18,3 +18,6 @@ dist/
 # Other generated files
 *.log
 .DS_Store
+
+# 个人信息（Notion 数据库 ID 等）只保存在本地，绝不上传；仓库只提供 config/private.example.yaml 模板
+config/private.yaml

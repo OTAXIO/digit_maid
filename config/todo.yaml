@@ -8,3 +8,6 @@ popup_reminder_hours: 0.5
 
 # p：点击“稍后提醒”后延迟多少分钟再次弹出。
 snooze_minutes: 10
+
+
+# Notion 同步等含个人信息的设置不在这里，见 config/private.example.yaml。

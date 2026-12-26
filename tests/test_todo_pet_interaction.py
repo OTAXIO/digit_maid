@@ -9,8 +9,8 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, QPointF, Qt, QTimer
-from PyQt6.QtGui import QMouseEvent
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtGui import QAction, QMouseEvent
+from PyQt6.QtWidgets import QApplication, QMenu
 
 from src.ui.maid_window import MaidWindow
 from src.ui.menu_controller import OptionMenuController
@@ -93,7 +93,12 @@ class TodoPetInteractionTests(unittest.TestCase):
         grab_offset = QPoint(20, 20)
         self._mouse(QEvent.Type.MouseButtonPress, self.maid.pos() + grab_offset)
         self._mouse(QEvent.Type.MouseMove, top_left + grab_offset)
+        # 松手后切换动作会平移窗口以保持脚底不动，所以记录松手瞬间的脚底位置。
+        self.dropped_feet_x = self.maid._anchor_global().x()
         self._mouse(QEvent.Type.MouseButtonRelease, top_left + grab_offset)
+
+    def assertFeetStayWhereDropped(self):
+        self.assertAlmostEqual(self.maid._anchor_global().x(), self.dropped_feet_x, delta=1)
 
     def _due_items(self, completed=False):
         now = datetime.now()
@@ -106,7 +111,7 @@ class TodoPetInteractionTests(unittest.TestCase):
         original = self.maid.pos()
         self._drag_to(QPoint(350, 100))
         self.assertNotEqual(self.maid.pos(), original)
-        self.assertEqual(self.maid.x(), 350)
+        self.assertFeetStayWhereDropped()
         self.assertTrue(self.maid._is_falling)
         self.assertEqual(self.maid.current_action, "fly")
         self.assertTrue(self.panel.isVisible())
@@ -114,6 +119,73 @@ class TodoPetInteractionTests(unittest.TestCase):
         # 即使发生动作结束回调，待办的交互状态也不能替换下落动作。
         self.maid._on_action_finished()
         self.assertEqual(self.maid.current_action, "fly")
+
+    def test_drag_turn_keeps_grab_point_and_animation_frame(self):
+        self.maid.user_scale = 1.0
+        self.maid.play_action("interact", force_loop=True)
+        self.maid.move(250, 160)
+        grab = self.maid.pos() + QPoint(20, 20)
+        feet = self.maid._anchor_global()
+        self._mouse(QEvent.Type.MouseButtonPress, grab)
+        self._mouse(QEvent.Type.MouseMove, grab + QPoint(20, 0))
+        self.maid.current_movie._advance()
+        self._mouse(QEvent.Type.MouseMove, grab + QPoint(10, 0))
+        self.assertTrue(self.maid.is_flipped)
+        self.assertEqual(self.maid.current_movie.currentFrameNumber(), 1)
+        self.assertAlmostEqual(self.maid._anchor_global().x(), feet.x() + 10, delta=1)
+        self.assertAlmostEqual(self.maid._anchor_global().y(), feet.y(), delta=1)
+
+    def test_closing_either_menu_restores_idle_and_releases_resources(self):
+        self.panel._close_from_symbol()
+        self.maid.user_scale = 1.0
+        self.maid.move(250, self.maid._bottom_y_limit())
+        self.maid.play_action("idle")
+        for style in ("circular", "list"):
+            with self.subTest(style=style), patch("src.ui.action.startup.is_startup_enabled", return_value=False), \
+                 patch("src.ui.action.load_dialog_theme", return_value={"menu_style": style}) as theme:
+                before = len(self.maid.findChildren(QAction))
+                if style == "list":
+                    QTimer.singleShot(0, lambda: self.maid.findChild(QMenu).close())
+                self.assertTrue(self.maid._request_context_menu(self.maid.pos()))
+                if style == "circular":
+                    menu = self.actions.circular_menu
+                    menu.close_menu()
+                    self.assertFalse(menu.inactivity_timer.isActive())
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                theme.assert_called_once()
+                self.assertFalse(self.maid.menu_controller.is_menu_open)
+                self.assertEqual(self.maid.current_action, "idle")
+                self.assertTrue(self.maid.inactivity_timer.isActive())
+                self.assertEqual(len(self.maid.findChildren(QAction)), before)
+                self.assertFalse(self.maid.findChildren(QMenu))
+
+    def test_dismissing_list_during_scale_preview_restores_size_and_control(self):
+        self.panel._close_from_symbol()
+        previous = self.maid.user_scale
+
+        def preview_and_dismiss():
+            self.actions._start_custom_scale_adjustment()
+            self.maid.adjust_scale_by_wheel_delta(-120 if previous > 1 else 120)
+            self.maid.findChild(QMenu).close()
+
+        with patch("src.ui.action.load_dialog_theme", return_value={"menu_style": "list"}), \
+             patch("src.ui.action.startup.is_startup_enabled", return_value=False), \
+             patch.object(self.maid, "_save_persisted_user_scale") as save:
+            QTimer.singleShot(0, preview_and_dismiss)
+            self.actions.show_context_menu(self.maid.pos())
+            save.assert_not_called()
+        self.assertEqual(self.maid.user_scale, previous)
+        self.assertFalse(self.maid._custom_scale_adjusting)
+        self.assertTrue(self.actions.can_open_menu())
+
+    def test_early_idle_timeout_waits_for_remaining_time(self):
+        self.panel._close_from_symbol()
+        self.maid.inactivity_timer.stop()
+        self.maid._inactivity_deadline = 100.25
+        with patch("src.ui.maid_window.time.monotonic", return_value=100):
+            self.maid._on_inactivity_timeout()
+        self.assertTrue(self.maid.inactivity_timer.isActive())
+        self.assertEqual(self.maid.inactivity_timer.interval(), 250)
 
     def test_drag_to_either_edge_hides_and_click_wakes_without_unlocking_menu(self):
         area = self.maid.screen().availableGeometry()
@@ -139,7 +211,7 @@ class TodoPetInteractionTests(unittest.TestCase):
         self.assertTrue(self.panel.isVisible())
         # 保护只限制隐藏，不限制用户继续拖动。
         self._drag_to(QPoint(350, 100))
-        self.assertEqual(self.maid.x(), 350)
+        self.assertFeetStayWhereDropped()
 
     def test_saving_due_task_wakes_hidden_pet_without_popup_or_menu_unlock(self):
         self._drag_to(QPoint(-100, 100))

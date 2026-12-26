@@ -1,0 +1,92 @@
+# 个人配置模板（可以上传，不含任何个人信息）
+#
+# 使用方法：把本文件复制为同目录下的 private.yaml，再填入自己的信息。
+# 打包后的 exe 不含个人配置：把 private.yaml 放在 exe 所在文件夹即可生效。
+#   PowerShell：Copy-Item config/private.example.yaml config/private.yaml
+#   bash/zsh： cp config/private.example.yaml config/private.yaml
+#
+# private.yaml 已写入 .gitignore，只保存在本机，不会提交到 GitHub，
+# 也不会被打进安装包。以后凡是个人信息（数据库 ID、个人路径等）都写在 private.yaml。
+# Notion 令牌不要写在任何文件里：运行 python -m src.services.notion_setup 保存到本机加密存储。
+
+# Notion 同步（可选）。待办会同步到一个 Notion 数据库，在 Notion Calendar 中添加该数据库即可按日期查看。
+notion_sync:
+  # 改为 true 并重启桌宠后开始同步
+  enabled: false
+  # 数据库网址中 ?v= 之前的 32 位 ID，例如 https://www.notion.so/<这里>?v=...
+  database_id: ""
+  # 同步间隔（分钟），1–1440
+  interval_minutes: 5
+  # 数据库属性名：标题、日期（可含时间）、完成（勾选框）
+  title_property: 名称
+  date_property: 日期
+  done_property: 完成
+
+# AI 对话（可选）：桌宠会聊天、自主走动和做动作，偶尔开口，并按语气做动作。
+# 角色的性格和说话方式写在 config/agent.md（打包版可在 exe 旁放一份 agent.md 覆盖）。
+# 密钥不要写在这里：右键菜单 设置 → AI 设置 → 设置密钥，加密保存在本机；
+# 也可以用环境变量 DIGITMAID_LLM_API_KEY 提供。
+# 使用官方 anthropic SDK，任何兼容 Anthropic Messages API 的服务都可用，换服务商只改 base_url 和 model。
+# base_url 填服务商给的地址即可，末尾的 /v1 会自动去掉（SDK 自己拼 /v1/messages）。
+# 例：上海交大校内服务 base_url: https://models.sjtu.edu.cn/api/v1，model: deepseek-chat
+ai:
+  # 保存密钥后默认开启；写 false 彻底关闭（不发任何请求）
+  enabled: true
+  base_url: https://api.deepseek.com/anthropic
+  model: deepseek-v4-flash
+  # 单次回复的最大 token 数，64–4000
+  max_tokens: 400
+  # 自主行动的平均间隔（分钟），到点由模型决定做个动作或说句话；0 表示关闭自主行动
+  proactive_minutes: 12
+  # 自主开口的最短间隔（分钟），期间只做动作不说话；回答你的话不受限制
+  speak_cooldown_minutes: 45
+  # 这段时间内不自主行动，可跨零点；留空表示不限制
+  quiet_hours: "23:30-08:00"
+  # 是否把待办标题发给模型（用于提醒和闲聊）
+  share_todos: true
+  # 允许维维美在主动对话的气泡和聊天记录中配上表情包
+  stickers: true
+  # 追加在 agent.md 之后的个人设定，例如称呼、口癖；可以多行
+  persona: ""
+  # AI 工具权限（可选，仅在主人主动对话时生效，后台自主行动不会调用工具）
+  tools:
+    # 免 Key 联网搜索与读取公网网页
+    web_search: true
+    # 查询日程/待办（关闭 share_todos 时自动一并关闭）
+    todo_read: true
+    # 新增、修改、标记完成日程/待办（直接执行）
+    todo_write: true
+    # 删除日程/待办
+    todo_delete: true
+    # 删除日程前弹窗请主人确认（建议保持 true）
+    confirm_todo_delete: true
+    # 启动菜单里已配置好的软件（仅白名单应用）
+    open_app: true
+    # 截取屏幕并保存图片
+    screenshot: true
+    # 连续动作表演和限时跟随鼠标
+    performance: true
+    # 掷骰子、抛硬币、抽签和猜拳
+    games: true
+    # 本机专注计时和短时提醒
+    focus_timer: true
+  # 免 Key 联网搜索设置（可选）
+  web_search:
+    # auto：优先 Bing（国内直连可用），无结果或失败时自动回退 DuckDuckGo；也可填 bing / duckduckgo
+    provider: auto
+    # 单次搜索返回条数，1–8
+    max_results: 5
+    # 单次请求超时（秒），3–30
+    timeout_seconds: 12
+
+# 个人菜单（可选）：与 config/menu.yaml 的 menus 结构相同，启动时合并。
+# 同名启动项会把这里的路径排在前面优先尝试；也可以新增自己的分类和启动项。
+# 示例（去掉行首的 # 后按自己的安装位置修改）：
+# menus:
+#   APP:
+#     网易云:
+#       launch:
+#         - D:\你的安装目录\cloudmusic.exe
+#     我的软件:
+#       launch:
+#         - D:\Tools\MyApp\MyApp.exe

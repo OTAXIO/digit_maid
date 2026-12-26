@@ -1,0 +1,16 @@
+# 项目仍以 requirements.txt 安装依赖；这里只放开发工具配置。
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["build", "dist", "resource"]
+
+[tool.ruff.lint]
+# 只开"几乎一定是 bug"的规则：语法错误、pyflakes、bugbear。
+# 风格类规则（E/W/I 等）暂不启用，避免一次性大面积改格式。
+select = ["E9", "F", "B"]
+ignore = [
+    "B905",  # zip() 不强制 strict=，现有调用都是等长序列
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B007"]

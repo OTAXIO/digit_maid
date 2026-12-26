@@ -11,6 +11,51 @@ class MenuConfigTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         return path
 
+    def test_private_menus_merge_before_public_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            public = self._write(directory, """
+menus:
+  APP:
+    GAME:
+      Steam:
+        launch:
+          - C:/Program Files/Steam/steam.exe
+  TOOL:
+    系统工具:
+      截图:
+        action: screenshot
+""")
+            private = Path(directory, "private.yaml")
+            private.write_text("""
+menus:
+  APP:
+    GAME:
+      Steam:
+        launch:
+          - E:/steam/steam.exe
+          - C:/Program Files/Steam/steam.exe
+    我的软件:
+      launch:
+        - D:/Tools/app.exe
+""", encoding="utf-8")
+            paths = load_menu_config(public, private_path=private).launch_paths()
+            self.assertEqual(paths["Steam"], ["E:/steam/steam.exe", "C:/Program Files/Steam/steam.exe"])
+            self.assertEqual(paths["我的软件"], ["D:/Tools/app.exe"])
+            # 显式路径且未给 private_path 时不读取个人配置，保持测试隔离。
+            self.assertNotIn("我的软件", load_menu_config(public).launch_paths())
+
+    def test_missing_private_file_keeps_public_menu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            public = self._write(directory, """
+menus:
+  APP:
+    A:
+      launch:
+        - a.exe
+""")
+            config = load_menu_config(public, private_path=Path(directory, "private.yaml"))
+            self.assertEqual(config.launch_paths()["A"], ["a.exe"])
+
     def test_app_and_tool_sections_are_distinct_and_nested(self):
         with tempfile.TemporaryDirectory() as directory:
             path = self._write(

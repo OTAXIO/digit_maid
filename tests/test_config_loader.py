@@ -1,7 +1,12 @@
+import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from src.config.base import clear_bundled_config_cache, preload_bundled_configs
+from src.config.loader import load_agent_prompt, load_ai_config
+from src.config.menu_loader import load_menu_config
 
 from src.config import (
     ConfigError,
@@ -16,6 +21,13 @@ class ConfigLoaderTests(unittest.TestCase):
         path = Path(directory, name)
         path.write_text(content, encoding="utf-8")
         return path
+
+    def test_utf8_bom_does_not_hide_first_key(self):
+        # 记事本／PowerShell 5.1 保存的文件带 BOM，第一个段落不能因此被忽略。
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "private.yaml")
+            path.write_text("ai:\n  model: bom-model\n", encoding="utf-8-sig")
+            self.assertEqual(load_ai_config(path)["model"], "bom-model")
 
     def test_unsafe_yaml_constructor_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -135,6 +147,39 @@ loops:
             ):
                 config = load_todo_reminder_config(path)
             self.assertEqual(config["desktop_guard_hours"], 2.0)
+
+    def test_bundled_configs_survive_meipass_temp_cleanup(self):
+        with tempfile.TemporaryDirectory() as bundle_dir, tempfile.TemporaryDirectory() as exe_dir:
+            cfg_dir = Path(bundle_dir, "config")
+            cfg_dir.mkdir()
+            (cfg_dir / "menu.yaml").write_text(
+                "menus:\n  APP:\n    记事本:\n      launch:\n        - notepad.exe\n  TOOL: {}\n",
+                encoding="utf-8",
+            )
+            (cfg_dir / "dialog_style.yaml").write_text("menu_style: list\n", encoding="utf-8")
+            (cfg_dir / "agent.md").write_text("内置维维美设定", encoding="utf-8")
+
+            private_file = Path(exe_dir, "private.yaml")
+            private_file.write_text("ai:\n  model: first-model\n", encoding="utf-8")
+
+            clear_bundled_config_cache()
+            self.addCleanup(clear_bundled_config_cache)
+            with patch.object(sys, "frozen", True, create=True), \
+                 patch.object(sys, "_MEIPASS", bundle_dir, create=True), \
+                 patch.object(sys, "executable", str(Path(exe_dir, "DigitMaid.exe"))):
+                preload_bundled_configs()
+                # 模拟系统清理 %TEMP%\_MEIxxxxxx 目录
+                shutil.rmtree(cfg_dir)
+
+                menu = load_menu_config()
+                self.assertEqual(menu.launch_paths(), {"记事本": ["notepad.exe"]})
+                self.assertEqual(load_dialog_theme()["menu_style"], "list")
+                self.assertEqual(load_agent_prompt(), "内置维维美设定")
+
+                # exe 旁的 private.yaml 不缓存，修改后可立即读到新值
+                self.assertEqual(load_ai_config()["model"], "first-model")
+                private_file.write_text("ai:\n  model: updated-model\n", encoding="utf-8")
+                self.assertEqual(load_ai_config()["model"], "updated-model")
 
 
 if __name__ == "__main__":

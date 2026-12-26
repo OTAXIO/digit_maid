@@ -1,23 +1,23 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import sys
 from pathlib import Path
 
 
 REPO_ROOT = Path(SPECPATH).resolve().parents[2]
+sys.path.insert(0, str(Path(SPECPATH).resolve().parent))
+from runtime_resources import RUNTIME_EXCLUDES, runtime_datas  # noqa: E402  共用的打包清单
 
 a = Analysis(
     [str(REPO_ROOT / 'src' / 'core' / 'run.py')],
     pathex=[str(REPO_ROOT)],
     binaries=[],
-    datas=[
-        (str(REPO_ROOT / 'resource'), 'resource'),
-        (str(REPO_ROOT / 'config'), 'config'),
-    ],
+    datas=runtime_datas(REPO_ROOT),
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=RUNTIME_EXCLUDES,
     noarchive=False,
     optimize=0,
 )

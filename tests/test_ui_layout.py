@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QCoreApplication, QEvent
+from PyQt6.QtCore import QCoreApplication, QEvent, Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from src.menu.layout import radial_layout
@@ -96,4 +97,25 @@ class SpeechBubbleTests(unittest.TestCase):
         self.assertTrue(area.contains(bubble.geometry()))
         self.assertGreater(bubble.scroll.verticalScrollBar().maximum(), 0)
         bubble.close()
+        target.deleteLater()
+
+    def test_speech_types_out_and_click_finishes_then_closes(self):
+        target = QWidget()
+        target.setGeometry(100, 250, 120, 120)
+        system = DialogueSystem(target)
+        with patch("src.ui.dialogue.load_dialog_theme", return_value={}):
+            system.say("主人<好>\n加油", duration_ms=10000)
+        bubble = system.current_bubble
+        full_height = bubble.height()
+        self.assertEqual(bubble.label.text(), "")
+        bubble._reveal_next()
+        bubble._reveal_next()
+        self.assertEqual(bubble.label.text(), "主人")
+        self.assertEqual(bubble.height(), full_height)
+        bubble.show()
+        QTest.mouseClick(bubble, Qt.MouseButton.LeftButton)
+        self.assertEqual(bubble.label.text(), "主人&lt;好&gt;<br>加油")
+        self.assertFalse(bubble.reveal_timer.isActive())
+        QTest.mouseClick(bubble, Qt.MouseButton.LeftButton)
+        self.assertIsNone(system.current_bubble)
         target.deleteLater()
