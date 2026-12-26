@@ -289,7 +289,7 @@ class _ScriptedClient:
         self.replies = list(replies)
         self.calls = []
 
-    def complete(self, system, messages):
+    def complete(self, system, messages, *, cancelled=None):
         self.calls.append(messages)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):

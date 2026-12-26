@@ -108,6 +108,34 @@ class ChatBarTests(unittest.TestCase):
         bar.submit()
         self.assertEqual(companion.asked, [])
 
+    def test_long_urls_wrap_without_inserting_characters_in_copied_text(self):
+        companion, bar = self.make()
+        url = "https://example.com/" + "x" * 420 + "?cat=1&sort=2"
+        companion.reply_presented.emit(CompanionReply(url, None), True)
+        QTest.qWait(30)
+        self.assertEqual(bar.transcript.horizontalScrollBar().maximum(), 0)
+        self.assertGreater(bar.transcript.height(), 3 * bar.transcript.fontMetrics().height())
+        bar.transcript.selectAll()
+        self.assertIn(url, bar.transcript.textCursor().selectedText())
+        for _ in range(3):
+            companion.reply_presented.emit(CompanionReply(url, None), True)
+        bar._reposition()
+        QTest.qWait(35)
+        self.assertGreater(bar.transcript.verticalScrollBar().maximum(), 0)
+        self.assertEqual(bar.transcript.horizontalScrollBar().maximum(), 0)
+
+    def test_theme_switch_does_not_move_the_readers_position(self):
+        companion, bar = self.make()
+        for _ in range(8):
+            companion.reply_presented.emit(CompanionReply("比昨天还长的记录。" * 12, None), True)
+        QTest.qWait(35)
+        scroll = bar.transcript.verticalScrollBar()
+        self.assertGreater(scroll.maximum(), 20)
+        scroll.setValue(15)
+        bar.theme_button.click()
+        QTest.qWait(35)
+        self.assertEqual(scroll.value(), 15)
+
     def test_placeholder_hidden_while_ime_composing(self):
         from PyQt6.QtGui import QInputMethodEvent
 

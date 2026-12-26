@@ -80,12 +80,16 @@ BUILTIN_TOOLS: tuple[ToolSpec, ...] = (
     ),
     ToolSpec(
         name="play_game",
-        description="掷骰子 dice、抛硬币 coin、随机挑选 pick、猜拳 rps。按工具结果解说，每局只调用一次。"
-                    "猜拳必须由主人先出拳，不可替主人选择。",
+        description="掷骰子 dice、抛硬币 coin、随机挑选 pick、猜拳 rps、猜数字 guess、查看战绩 score。"
+                    "猜数字由本机出题，1～100 共七次机会。只提交博士本轮明确给出的数字或出拳，不能代猜。"
+                    "每轮只猜一次，按回执解说。仅在博士明确认输时用 give_up。",
         input_schema={
             "type": "object",
             "properties": {
-                "game": {"type": "string", "enum": ["dice", "coin", "pick", "rps"]},
+                "game": {"type": "string", "enum": ["dice", "coin", "pick", "rps", "guess", "score"]},
+                "operation": {"type": "string", "enum": ["start", "guess", "status", "give_up"],
+                              "description": "猜数字必填。开局、提交猜测、查询进度、认输揭晓答案"},
+                "number": {"type": "integer", "minimum": 1, "maximum": 100, "description": "博士猜的数"},
                 "count": {"type": "integer", "minimum": 1, "maximum": 10, "description": "骰子数量，默认 1"},
                 "sides": {"type": "integer", "minimum": 2, "maximum": 100, "description": "骰子面数，默认 6"},
                 "options": {"type": "array", "minItems": 2, "maxItems": 20,

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import random
-import threading
 import time
 from dataclasses import replace
 from datetime import datetime
@@ -32,9 +31,11 @@ from src.domain.companion import (
     wrap_user_message,
 )
 from src.domain.companion_tools import build_tools_prompt_section
+from src.domain.pet_commands import COMMAND_TOOLS, parse_command
 from src.function.todo_store import _get_app_data_dir, load_todo_items_by_date
 from src.services.llm_client import LLMClient, LLMError
 from src.services.secret_store import LLM_API_KEY, CredentialError, delete_secret, load_secret, save_secret
+from src.ui.companion_request import CompanionRequest
 from src.ui.companion_tools import CompanionToolRuntime
 from src.ui.pet_activities import FocusTimer, PetShow
 
@@ -50,8 +51,9 @@ INTERRUPTIBLE_ACTIONS = (set(ACTION_CHOICES) - WALK_TARGET_ACTIONS - {"walk"}) |
 
 
 class CompanionManager(QObject):
-    _finished = pyqtSignal(int, str, object, str, bool, object)  # 请求编号、用户消息、模型原文、错误、是否用户发起、工具回执
-    _ui_call_requested = pyqtSignal(object)  # 后台线程向 UI 线程调度同步调用
+    request_cancelled = pyqtSignal()
+    connection_changed = pyqtSignal()
+    game_changed = pyqtSignal(str)
     reply_presented = pyqtSignal(object, bool)  # 回复、是否回应用户
     request_failed = pyqtSignal(str)
     busy_changed = pyqtSignal(bool)
@@ -68,9 +70,8 @@ class CompanionManager(QObject):
         self._data_dir = data_dir
         self._clock = clock
         self._client = None
-        self._busy = False
+        self._request = None
         self._stopped = False
-        self._request_id = 0
         self.last_error = None
         self.memory = ConversationMemory()
         if config is None:
@@ -87,7 +88,6 @@ class CompanionManager(QObject):
         self.tool_runtime = tool_runtime or CompanionToolRuntime(
             self.maid,
             config=self.config,
-            run_on_ui_thread=self._invoke_on_ui_thread,
             pet_show=self.pet_show,
             focus_timer=self.focus,
         )
@@ -112,8 +112,6 @@ class CompanionManager(QObject):
         self._last_interaction = time.monotonic()
         self._last_spoke_at = None  # 上次自主开口的时间（monotonic）
         self._next_proactive_at = None
-        self._finished.connect(self._on_finished)
-        self._ui_call_requested.connect(self._run_ui_call)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_tick)
         if config.get("enabled"):
@@ -131,7 +129,54 @@ class CompanionManager(QObject):
 
     @property
     def is_busy(self):
-        return self._busy
+        return self._request is not None
+
+    @property
+    def games(self):
+        return self.tool_runtime.games
+
+    @property
+    def local_tools(self):
+        return COMMAND_TOOLS.intersection(spec.name for spec in self.tool_runtime.enabled_specs)
+
+    def run_local_command(self, text):
+        """只接受本机玩法，解析失败也不调用模型或通用工具分发。"""
+        if self._stopped or self.is_busy:
+            raise ValueError("请先停止当前回复，或等我说完。")
+        name, args = parse_command(text)
+        if name not in self.local_tools:
+            raise ValueError("这项玩法已在 ai.tools 中关闭。")
+        if name == "play_game":
+            self._play_game(args)
+        elif name == "pet_show":
+            message = self.pet_show.command(args)
+            if args["mode"] == "follow":
+                message = f"跑啊，博士。给你 {args['seconds']} 秒甩掉我。"
+            self._present(CompanionReply(message, None, "proud" if self.pet_show.active else None))
+        elif name == "focus_timer":
+            message = self.focus.command(args, local=True)
+            if args["operation"] == "start":
+                message += "。这段时间我替你守着。"
+            self._present(CompanionReply(message, None))
+        self.note_interaction()
+
+    def _play_game(self, args):
+        reply = self.games.local_reply(args)
+        if args["game"] in ("rps", "guess"):
+            self.game_changed.emit(args["game"])
+        self._present(reply)
+
+    def play_local_game(self, args):
+        if self._stopped or self.is_busy or self.games is None:
+            return False
+        if args.get("game") not in ("rps", "guess"):
+            return False
+        self.note_interaction()
+        try:
+            self._play_game(args)
+        except ValueError as exc:
+            self._present(CompanionReply(str(exc), None))
+        return True
 
     @property
     def status(self):
@@ -185,19 +230,25 @@ class CompanionManager(QObject):
             return False, str(exc)
         if not self.config.get("enabled"):
             return True, "密钥已保存，但 private.yaml 里 ai.enabled 为 false，改为 true 后重启生效。"
-        if self._connect(api_key.strip()):
-            return True, "密钥已保存在本机加密存储，可以和本小姐聊天了。"
+        self.cancel_request()
+        connected = self._connect(api_key.strip())
+        self.connection_changed.emit()
+        if connected:
+            return True, "密钥已加密保存在本机。博士，轮到你开口了。"
         return False, self.last_error or "密钥已保存，但连接失败"
 
     def clear_api_key(self):
         delete_secret(self._resolve_data_dir(), LLM_API_KEY)
+        self.cancel_request()
         self._client = None
         self.timer.stop()
         self.memory.clear()
         self.last_error = "未设置密钥"
+        self.connection_changed.emit()
 
     def stop(self):
         self._stopped = True
+        self.cancel_request()
         self.timer.stop()
         self.pet_show.stop(restore=False)
         self.focus.stop()
@@ -215,6 +266,8 @@ class CompanionManager(QObject):
 
     def set_chat_mode(self, enabled):
         self.chat_mode = bool(enabled)
+        if enabled and self._request is not None and not self._request.from_user:
+            self.cancel_request()
         self.note_interaction()
         if not enabled:
             self._schedule_proactive()
@@ -223,15 +276,32 @@ class CompanionManager(QObject):
         self.autonomy = bool(enabled)
         if self.autonomy:
             self._schedule_proactive()
+        elif self._request is not None and not self._request.from_user:
+            self.cancel_request()
 
-    def _set_busy(self, busy):
-        self._busy = busy
-        self.busy_changed.emit(busy)
+    def cancel_request(self):
+        request = self._request
+        if request is None:
+            return False
+        request.cancel()
+        self._request = None
+        if not self._stopped:
+            if request.from_user:
+                self._record_result(request, None)
+                self._settle_after_thinking()
+                self.request_cancelled.emit()
+            self.tool_status_changed.emit("")
+            self.busy_changed.emit(False)
+        return True
 
     # ---------- 请求 ----------
     def ask(self, text):
         text = (text or "").strip()
-        if not text or not self.available or self._busy:
+        if not text or not self.available:
+            return False
+        if self._request is not None and not self._request.from_user:
+            self.cancel_request()
+        if self.is_busy:
             return False
         self.note_interaction()
         self._schedule_proactive()
@@ -240,97 +310,54 @@ class CompanionManager(QObject):
         return self._send(text)
 
     def speak_proactively(self):
-        if not self.available or self._busy:
+        if not self.available or self.is_busy:
             return False
         return self._send(None)
 
     def _send(self, user_text):
         content = wrap_user_message(self._collect_context(), user_text)
-        if user_text is not None and self.supports_tools:
-            if self.pet_show.active or self.focus.active:
-                activities = [self.pet_show.status(), self.focus.status() if self.focus.active else ""]
+        if user_text is not None:
+            activities = [self.pet_show.status(), self.focus.status(public=True) if self.focus.active else "",
+                          self.games.context() if self.games else ""]
+            if any(activities):
                 content = "[当前活动] " + "，".join(filter(bool, activities)) + "\n" + content
         messages = self.memory.messages_with(content)
-        self._set_busy(True)
-        self._request_id += 1
-        worker = threading.Thread(
-            target=self._run_request,
-            args=(self._request_id, self._client, content, messages, user_text is not None),
-            name="companion-llm",
-            daemon=True,
+        use_tools = user_text is not None and self.supports_tools and bool(self.tool_runtime.anthropic_tools)
+        prompt = self.system_prompt if use_tools else self.chat_only_prompt
+        request = CompanionRequest(
+            self._client, self.tool_runtime, messages, prompt if user_text is not None else self.proactive_system_prompt,
+            from_user=user_text is not None, use_tools=use_tools,
         )
-        worker.start()
+        request.progress.connect(self._on_progress)
+        request.finished.connect(self._on_finished)
+        self._request = request
+        self.busy_changed.emit(True)
+        request.start()
         return True
 
-    def _invoke_on_ui_thread(self, fn):
-        if threading.current_thread() is threading.main_thread():
-            return fn()
-        if self._stopped:
-            raise RuntimeError("桌宠已关闭")
-        done = threading.Event()
-        box = {}
-        self._ui_call_requested.emit((fn, done, box))
-        while not done.wait(0.05):
-            if self._stopped:
-                raise RuntimeError("桌宠已关闭")
-        if "error" in box:
-            raise box["error"]
-        return box.get("result")
+    def _on_progress(self, request, status):
+        if request is self._request:
+            self.tool_status_changed.emit(status)
 
-    def _run_ui_call(self, payload):
-        fn, done, box = payload
-        try:
-            if self._stopped:
-                raise RuntimeError("桌宠已关闭")
-            # 保持工具运行时指向最新的 maid 实例（方便测试替换 self.maid）。
-            self.tool_runtime.maid = self.maid
-            box["result"] = fn()
-        except Exception as exc:
-            box["error"] = exc
-        finally:
-            done.set()
+    def _record_result(self, request, raw):
+        events = list(request.events)
+        if events:
+            self.tool_events_recorded.emit(events)
+            if request.game:
+                self.game_changed.emit(request.game)
+            receipt = "；".join(("成功 " if e["ok"] else "失败 ") + e["summary"] for e in events)
+            raw = f"[工具回执：{receipt}]\n" + (raw or "本轮未收到最终回复。")
+        if raw:
+            self.memory.record(request.content, raw)
 
-    def _run_request(self, request_id, client, content, messages, from_user):
-        tool_events = []
-
-        def record_tool(name, ok, summary):
-            # 即使后续请求超时，也要让用户看到已经执行的操作。
-            tool_events.append({"tool": name, "ok": ok, "summary": summary})
-            self.tool_status_changed.emit("正在整理回答……")
-
-        try:
-            use_tools = from_user and self.supports_tools and bool(self.tool_runtime.anthropic_tools)
-            if use_tools:
-                raw, tool_events = client.complete_with_tools(
-                    self.system_prompt,
-                    messages,
-                    tools=self.tool_runtime.anthropic_tools,
-                    execute_tool=self.tool_runtime.execute,
-                    max_rounds=5,
-                    on_tool_start=lambda name, _args: self.tool_status_changed.emit(
-                        self.tool_runtime.status_label_for(name)
-                    ),
-                    on_tool_done=record_tool,
-                )
-            else:
-                prompt = self.chat_only_prompt if from_user else self.proactive_system_prompt
-                raw = client.complete(prompt, messages)
-            error = ""
-        except LLMError as exc:
-            raw, error = None, str(exc)
-        except Exception as exc:  # 线程里的未知异常也必须回到 UI 线程解除 busy
-            raw, error = None, f"请求失败：{type(exc).__name__}"
-        self._finished.emit(request_id, content, raw, error, from_user, tool_events)
-
-    def _on_finished(self, request_id, content, raw, error, from_user, tool_events):
-        if request_id != self._request_id:
+    def _on_finished(self, request, raw, error):
+        if request is not self._request or self._stopped:
             return
+        self._request = None
         self.tool_status_changed.emit("")
-        self._set_busy(False)
-        if self._stopped:
-            return
-        if tool_events:
-            self.tool_events_recorded.emit(list(tool_events))
+        self.busy_changed.emit(False)
+        self._record_result(request, raw)
+        from_user = request.from_user
         if raw is None:
             # 自主行动失败只记录，不打扰用户；用户提问失败要给出原因。
             self.last_error = error
@@ -341,15 +368,9 @@ class CompanionManager(QObject):
                 self._settle_after_thinking()
             return
         self.last_error = None
-        memory_reply = raw
-        if tool_events:
-            receipt_text = "；".join(event.get("summary", "") for event in tool_events if event.get("summary"))
-            if receipt_text:
-                memory_reply = f"[本轮已执行工具：{receipt_text}]\n{raw}"
-        self.memory.record(content, memory_reply)
         max_chars = USER_MAX_SAY_CHARS if from_user else MAX_SAY_CHARS
         reply = parse_reply(raw, self.choices, max_say_chars=max_chars)
-        if any(e.get("tool") == "pet_show" and e.get("ok") for e in tool_events):
+        if any(e.get("tool") == "pet_show" and e.get("ok") for e in request.events):
             # 表演可能已播完或被手动停止。迟到的回复不能再次启动动作。
             reply = replace(reply, action=None)
         self._present(reply, from_user)
@@ -507,7 +528,7 @@ class CompanionManager(QObject):
         return getattr(maid, "current_action", "idle") in INTERRUPTIBLE_ACTIONS
 
     def _on_tick(self):
-        if (self._next_proactive_at is None or not self.available or self._busy or self.chat_mode
+        if (self._next_proactive_at is None or not self.available or self.is_busy or self.chat_mode
                 or not self.autonomy or self.pet_show.active or self.focus.timer.isActive()):
             return
         if time.monotonic() < self._next_proactive_at:
