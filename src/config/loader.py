@@ -261,6 +261,7 @@ DEFAULT_AI_CONFIG = {
     # 是否把今天的待办标题发给模型，用于提醒和闲聊。
     "share_todos": True,
     "stickers": True,
+    "shortcuts": {},
     # 自主行动的平均间隔（分钟）：到点时由模型决定做个动作或说句话；0 表示关闭自主行动。
     "proactive_minutes": 12,
     # 自主开口的最短间隔（分钟）：冷却期内自主行动只做动作不说话；回答主人不受限制。0 表示不限制。
@@ -309,6 +310,13 @@ def load_ai_config(path: Optional[Path] = None) -> dict[str, Any]:
     config["enabled"] = payload.get("enabled") is not False
     config["share_todos"] = payload.get("share_todos") is not False
     config["stickers"] = payload.get("stickers") is not False
+    shortcuts = payload.get("shortcuts")
+    if isinstance(shortcuts, dict):
+        for key, value in shortcuts.items():
+            label = clean_scalar(key, max_chars=24)
+            command = clean_scalar(value, max_chars=500)
+            if label and command:
+                config["shortcuts"][label] = command
     base_url = clean_scalar(payload.get("base_url"), max_chars=300)
     if base_url is not None:
         if _is_allowed_base_url(base_url):

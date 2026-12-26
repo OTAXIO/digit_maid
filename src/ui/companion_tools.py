@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -43,14 +44,13 @@ def _desktop_screenshot_dir() -> str:
 
 
 class CompanionToolRuntime:
-    """封装权限校验、UI 线程调度、删除确认和本地服务联动。"""
+    """封装权限校验、删除确认和本地服务联动。线程调度交给 CompanionRequest。"""
 
     def __init__(
         self,
         maid_window,
         *,
         config: dict[str, Any],
-        run_on_ui_thread: Callable[[Callable[[], Any]], Any],
         confirm_handler: Optional[Callable[[str, str], bool]] = None,
         web_search_fn=search_web,
         fetch_webpage_fn=fetch_webpage,
@@ -62,14 +62,12 @@ class CompanionToolRuntime:
     ):
         self.maid = maid_window
         self.config = config
-        self._run_on_ui_thread = run_on_ui_thread
         self._confirm_handler = confirm_handler
         self._web_search_fn = web_search_fn
         self._fetch_webpage_fn = fetch_webpage_fn
         self._list_apps_fn = list_apps_fn
         self._open_app_fn = open_app_fn
         self._screenshot_fn = screenshot_fn
-        self._games = PetGames()
         self._pet_show = pet_show
         self._focus_timer = focus_timer
 
@@ -85,6 +83,7 @@ class CompanionToolRuntime:
             share_todos=bool(config.get("share_todos", True)),
         )
         self._enabled_by_name: dict[str, ToolSpec] = {spec.name: spec for spec in self.enabled_specs}
+        self.games = PetGames() if "play_game" in self._enabled_by_name else None
         self.anthropic_tools: list[dict[str, Any]] = build_anthropic_tools(self.enabled_specs)
 
     @property
@@ -95,22 +94,28 @@ class CompanionToolRuntime:
         spec = TOOLS_BY_NAME.get(tool_name)
         return spec.status_label if spec is not None else "正在执行操作……"
 
-    def execute(self, tool_name: str, args: dict[str, Any]) -> tuple[bool, str, str]:
+    def requires_ui_thread(self, tool_name):
+        spec = self._enabled_by_name.get(tool_name)
+        return spec is not None and spec.requires_ui_thread
+
+    def execute(self, tool_name: str, args: dict[str, Any], *, cancelled=None) -> tuple[bool, str, str]:
         """执行单个工具调用，返回 (ok, 给用户看的简短回执, 给模型看的详细结果)。"""
         spec = self._enabled_by_name.get(tool_name)
         if spec is None:
             return False, f"未开启工具权限：{tool_name}", f"工具 {tool_name} 未启用或不存在，请不要调用。"
 
         payload = args if isinstance(args, dict) else {}
-        if spec.requires_ui_thread:
-            return self._run_on_ui_thread(lambda: self._dispatch(tool_name, payload))
+        if cancelled and cancelled():
+            raise CancelledError
+        if tool_name == "delete_todo":
+            return self._exec_delete_todo(payload, cancelled)
         return self._dispatch(tool_name, payload)
 
     def _dispatch(self, tool_name: str, args: dict[str, Any]) -> tuple[bool, str, str]:
         if tool_name in ("play_game", "pet_show", "focus_timer"):
             try:
                 if tool_name == "play_game":
-                    message = self._games.play(args)
+                    message = self.games.play(args)
                 else:
                     controller = self._pet_show if tool_name == "pet_show" else self._focus_timer
                     if controller is None:
@@ -131,8 +136,6 @@ class CompanionToolRuntime:
             return self._exec_update_todo(args)
         if tool_name == "complete_todo":
             return self._exec_complete_todo(args)
-        if tool_name == "delete_todo":
-            return self._exec_delete_todo(args)
         if tool_name == "list_apps":
             return self._exec_list_apps()
         if tool_name == "open_app":
@@ -316,7 +319,7 @@ class CompanionToolRuntime:
             cancel_text="取消",
         )
 
-    def _exec_delete_todo(self, args: dict[str, Any]) -> tuple[bool, str, str]:
+    def _exec_delete_todo(self, args: dict[str, Any], cancelled) -> tuple[bool, str, str]:
         ok_flush, flush_err = self._flush_panel_editor_if_open()
         if not ok_flush:
             return False, "待办面板草稿未保存", flush_err
@@ -343,6 +346,9 @@ class CompanionToolRuntime:
                 "主人在确认弹窗里取消了删除操作，未删除任何日程，请尊重主人决定并简短回应。",
             )
 
+        # 确认弹窗会运行嵌套事件循环，期间本轮请求可能已停止。
+        if cancelled and cancelled():
+            raise CancelledError
         ok, message, removed = delete_todo_item(
             target["date"],
             target["text"],

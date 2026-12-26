@@ -12,14 +12,12 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt6.QtCore import QCoreApplication, QEvent, QObject, QPoint, QSettings, Qt
+from PyQt6.QtCore import QObject, QSettings, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from src.config.loader import load_ai_config
-from src.domain.companion import STICKERS
 from src.domain.companion_tools import build_tools_prompt_section, resolve_enabled_tools
-from src.domain.pet_games import PetGames
 from src.function import todo_store
 from src.services.llm_client import LLMClient
 from src.services.web_search import (
@@ -37,8 +35,8 @@ from src.ui import companion as companion_module
 from src.ui.chat_bar import ChatBar
 from src.ui.companion import CompanionManager
 from src.ui.companion_tools import CompanionToolRuntime
-from src.ui.maid_window import MaidWindow
 from src.ui.theme import chat_theme
+from tests.pet_fixture import ScriptedClient
 
 APP = QApplication.instance() or QApplication([])
 
@@ -280,6 +278,69 @@ class LLMClientToolLoopTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
+    def test_guess_round_trip_via_sdk_chat_bar_and_local_input(self):
+        def reply(content, reason):
+            return {
+                "id": "msg_vivi", "type": "message", "role": "assistant", "model": "local",
+                "content": content, "stop_reason": reason, "stop_sequence": None,
+                "usage": {"input_tokens": 10, "output_tokens": 10},
+            }
+
+        _ToolLoopFakeHandler.responses = [
+            reply([{"type": "tool_use", "id": "game1", "name": "play_game",
+                    "input": {"game": "guess", "operation": "start"}}], "tool_use"),
+            reply([{"type": "text", "text": '{"say":"开局了！","action":"smile"}'}], "end_turn"),
+            reply([{"type": "text", "text": '{"say":"还有六次。","action":"smile"}'}], "end_turn"),
+        ]
+        maid = _FakeMaid()
+        manager = CompanionManager(maid.qobject, config=dict(companion_module.DEFAULT_AI_CONFIG, enabled=False,
+                                                            share_todos=False))
+        manager.maid = maid
+        manager._client = LLMClient("sk-test", base_url=self.base_url, model="local", max_tokens=400, timeout=5)
+        self.addCleanup(manager.stop)
+        bar = ChatBar(manager)
+        self.addCleanup(bar.deleteLater)
+        self.addCleanup(bar.close)
+        bar.open()
+
+        def send(text):
+            bar.input.setPlainText(text)
+            bar.submit()
+            deadline = time.monotonic() + 10
+            while manager.is_busy and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.assertFalse(manager.is_busy)
+
+        with patch("src.domain.pet_games.random.randint", return_value=73):
+            send("来猜数字")
+        self.assertTrue(bar.games.isVisible())
+        self.assertIn("开局了", bar.transcript.text())
+        send("50")
+        self.assertEqual(len(_ToolLoopFakeHandler.requests), 2)
+        self.assertIn("51～100", bar.games.status.text())
+        send("我还有几次？")
+        self.assertEqual(len(_ToolLoopFakeHandler.requests), 3)
+        messages = _ToolLoopFakeHandler.requests[-1]["messages"]
+        self.assertIn("51～100", messages[-1]["content"])
+        self.assertNotIn("73", messages[-1]["content"].split("\n")[0])
+        self.assertIn("还有六次", bar.transcript.text())
+
+    def test_cancelled_before_sdk_ready_does_not_send_data(self):
+        from concurrent.futures import CancelledError
+        from unittest.mock import Mock
+
+        stopped = threading.Event()
+        sdk = Mock()
+        client = LLMClient("sk-test", base_url=self.base_url, model="local", max_tokens=400)
+
+        def load_sdk():
+            stopped.set()
+            return sdk
+
+        with patch.object(client, "_sdk_client", side_effect=load_sdk), self.assertRaises(CancelledError):
+            client.complete("sys", [{"role": "user", "content": "hello"}], cancelled=stopped.is_set)
+        sdk.messages.create.assert_not_called()
+
     def test_tool_use_round_trip_returns_final_reply_and_events(self):
         _ToolLoopFakeHandler.responses = [
             {
@@ -418,42 +479,6 @@ class _FakeMaid:
         return True
 
 
-class _ToolScriptedClient:
-    """模拟支持 complete_with_tools 的 LLM 客户端，用于测试主线程桥接与交互。"""
-
-    def __init__(self, tool_calls, final_reply):
-        self.tool_calls = list(tool_calls)
-        self.final_reply = final_reply
-        self.complete_calls = []
-        self.tool_results = []
-
-    def complete(self, system, messages):
-        self.complete_calls.append((system, messages))
-        return self.final_reply
-
-    def complete_with_tools(
-        self,
-        system,
-        messages,
-        *,
-        tools,
-        execute_tool,
-        max_rounds=5,
-        on_tool_start=None,
-        on_tool_done=None,
-    ):
-        events = []
-        for name, args in self.tool_calls:
-            if on_tool_start:
-                on_tool_start(name, args)
-            ok, summary, content = execute_tool(name, args)
-            self.tool_results.append((name, ok, summary, content))
-            events.append({"tool": name, "ok": ok, "summary": summary})
-            if on_tool_done:
-                on_tool_done(name, ok, summary)
-        return self.final_reply, events
-
-
 class CompanionToolsIntegrationTests(unittest.TestCase):
     def _patch_todo_file(self):
         folder = tempfile.TemporaryDirectory()
@@ -488,7 +513,6 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
         manager.tool_runtime = CompanionToolRuntime(
             maid,
             config=config,
-            run_on_ui_thread=manager._invoke_on_ui_thread,
             confirm_handler=confirm_fn,
             web_search_fn=lambda q, **kw: SearchResponse(
                 query=q,
@@ -512,7 +536,7 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
 
     def test_add_todo_executes_directly_and_syncs_ui_and_notion(self):
         self._patch_todo_file()
-        client = _ToolScriptedClient(
+        client = ScriptedClient(
             [("add_todo", {"date": "2026-12-14", "text": "交实验报告", "ddl": "17:00"})],
             '{"say": "好啦，明天 17:00 交实验报告记下了。", "action": "talk"}',
         )
@@ -529,7 +553,7 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
 
     def test_add_todo_reloads_open_panel_without_triggering_notion_sync(self):
         self._patch_todo_file()
-        client = _ToolScriptedClient(
+        client = ScriptedClient(
             [("add_todo", {"date": "2026-12-14", "text": "买牛奶", "ddl": ""})],
             '{"say": "记好了。", "action": "talk"}',
         )
@@ -546,7 +570,7 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
         todo_store.add_todo_item("2026-12-14", "临时会议", ddl="14:00")
 
         # 用户取消删除
-        client_cancel = _ToolScriptedClient(
+        client_cancel = ScriptedClient(
             [("delete_todo", {"date": "2026-12-14", "match_text": "临时会议"})],
             '{"say": "哼，那本小姐就留着啦。", "action": "sit"}',
         )
@@ -560,7 +584,7 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
         self.assertEqual(len(todo_store.list_todo_items()), 1)  # 未删除
 
         # 用户确认删除
-        client_confirm = _ToolScriptedClient(
+        client_confirm = ScriptedClient(
             [("delete_todo", {"date": "2026-12-14", "match_text": "临时会议"})],
             '{"say": "已经帮你删掉啦。", "action": "talk"}',
         )
@@ -572,9 +596,43 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
         self.assertEqual(todo_store.list_todo_items(), [])
         self.assertEqual(maid2.notion_sync_manager.sync_requests, 1)
 
+    def test_cancel_during_delete_confirmation_prevents_stale_write(self):
+        self._patch_todo_file()
+        todo_store.add_todo_item("2026-12-14", "临时会议", ddl="14:00")
+        client = ScriptedClient(
+            [("delete_todo", {"date": "2026-12-14", "match_text": "临时会议"})], '{"say":"完成"}')
+        manager, maid, _ = self._make_manager(client)
+        manager.tool_runtime._confirm_handler = lambda *args: manager.cancel_request()
+        manager.ask("删除临时会议")
+        self._wait_idle(manager)
+        self.assertEqual(len(todo_store.list_todo_items()), 1)
+        self.assertEqual(maid.notion_sync_manager.sync_requests, 0)
+
+    def test_cancel_between_tool_signal_and_ui_delivery(self):
+        self._patch_todo_file()
+        client = ScriptedClient(
+            [("add_todo", {"date": "2026-12-14", "text": "临时会议"})], '{"say":"完成"}')
+        manager, maid, _ = self._make_manager(client)
+        from src.ui.companion_request import CompanionRequest
+
+        enqueued = threading.Event()
+        start = CompanionRequest.start
+
+        def observe(request):
+            request._invoke.connect(lambda *_: enqueued.set(), Qt.ConnectionType.DirectConnection)
+            start(request)
+
+        with patch.object(CompanionRequest, "start", observe):
+            manager.ask("加个会议")
+            self.assertTrue(enqueued.wait(2))
+            self.assertTrue(manager.cancel_request())
+        QTest.qWait(35)
+        self.assertEqual(todo_store.list_todo_items(), [])
+        self.assertEqual(maid.notion_sync_manager.sync_requests, 0)
+
     def test_web_search_open_app_and_screenshot_tools_work(self):
         self._patch_todo_file()
-        client = _ToolScriptedClient(
+        client = ScriptedClient(
             [
                 ("web_search", {"query": "Python 3.13"}),
                 ("list_apps", {}),
@@ -599,7 +657,7 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
 
     def test_proactive_mode_never_uses_tools(self):
         self._patch_todo_file()
-        client = _ToolScriptedClient(
+        client = ScriptedClient(
             [("add_todo", {"date": "2026-12-14", "text": "不该执行"})],
             '{"say": "", "action": "walk"}',
         )
@@ -613,7 +671,7 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
 
     def test_chat_bar_shows_tool_status_and_receipts(self):
         self._patch_todo_file()
-        client = _ToolScriptedClient(
+        client = ScriptedClient(
             [("web_search", {"query": "PyQt6"})],
             '{"say": "PyQt6 是 Python 的 Qt6 绑定。", "action": "talk"}',
         )
@@ -632,234 +690,6 @@ class CompanionToolsIntegrationTests(unittest.TestCase):
             transcript = bar.transcript.text()
             self.assertIn("✓ 已联网搜索「PyQt6」", transcript)
             self.assertIn("PyQt6 是 Python 的 Qt6 绑定", transcript)
-
-
-class PetGamesTests(unittest.TestCase):
-    def test_random_results_and_score(self):
-        games = PetGames()
-        with patch("src.domain.pet_games.random.randint", side_effect=[3, 6]):
-            self.assertIn("合计 9 点", games.play({"game": "dice", "count": 2}))
-        with patch("src.domain.pet_games.random.choice", side_effect=["石头", "布", "剪刀", "正面", "面"]):
-            for _ in range(3):
-                result = games.play({"game": "rps", "hand": "布"})
-            self.assertIn("1 胜 1 负 1 平", result)
-            self.assertIn("正面", games.play({"game": "coin"}))
-            self.assertIn("「面」", games.play({"game": "pick", "options": ["饭", "面"]}))
-
-    def test_invalid_inputs_and_permissions(self):
-        for args in ({"game": "dice", "sides": True}, {"game": "dice", "count": 11},
-                     {"game": "pick", "options": ["面", " 面"]}, {"game": "rps"}):
-            with self.subTest(args=args), self.assertRaises(ValueError):
-                PetGames().play(args)
-        disabled = {"games": False, "performance": False, "focus_timer": False}
-        names = {s.name for s in resolve_enabled_tools(disabled)}
-        self.assertFalse(names & {"play_game", "pet_show", "focus_timer"})
-
-
-class PetActivitiesTests(unittest.TestCase):
-    def setUp(self):
-        config = dict(companion_module.DEFAULT_AI_CONFIG, enabled=False, share_todos=False)
-        with patch("src.ui.maid_window.NotionSyncManager"), patch("src.ui.todo_reminder.QTimer.singleShot"), \
-                patch("src.ui.companion.load_ai_config", return_value=config):
-            self.maid = MaidWindow()
-        self.maid.user_scale = 1.0
-        self.maid._apply_clip_geometry()
-        self.maid._place_on_ground_initially()
-        self.maid.play_action("idle")
-        self.maid.show()
-        self.manager = self.maid.companion
-        self.client = _ToolScriptedClient([], '{"say":"好！","action":"sleep"}')
-        self.manager._client = self.client
-        self.show = self.manager.pet_show
-        self.bar = ChatBar(self.manager, self.maid)
-        self.bar.open()
-        self.controls = self.bar.activities
-
-    def tearDown(self):
-        self.manager.stop()
-        self.bar.close()
-        self.bar.deleteLater()
-        self.maid.shutdown_controller.finished = True
-        self.maid.todo_reminder_manager.stop()
-        self.maid.dialogue_system.hide_dialogue()
-        self.maid.close()
-        self.maid.deleteLater()
-        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-
-    def _send(self, calls):
-        self.client.tool_calls = calls
-        self.bar.submit()
-        deadline = time.monotonic() + 4
-        while self.manager.is_busy and time.monotonic() < deadline:
-            QTest.qWait(10)
-        self.assertFalse(self.manager.is_busy)
-        self.assertEqual(len(self.client.tool_results), len(calls))
-        self.assertTrue(all(result[1] for result in self.client.tool_results), self.client.tool_results)
-
-    def test_chat_to_real_walk_turn_and_expression(self):
-        self.controls.examples[0].click()
-        self.assertIn("转身", self.bar.input.toPlainText())
-        self.assertFalse(self.controls.examples[1].isEnabled())
-        steps = ["go_center", "turn", "cheer", "sit"]
-        self._send([("pet_show", {"mode": "perform", "steps": steps})])
-        self.assertIn("开始表演", self.bar.transcript.text())
-        self.show._advance()
-        self.assertEqual(self.maid.current_action, "move")
-        for _ in range(500):
-            if self.maid._walk_goal_x is None:
-                break
-            self.maid._on_wander_tick()
-        before = self.maid.is_flipped
-        self.show._advance()
-        self.assertNotEqual(before, self.maid.is_flipped)
-        for action in ["cheer", "sit", "idle"]:
-            self.show._advance()
-            self.assertEqual(self.maid.current_action, action)
-        self.assertFalse(self.show.active)
-        self.assertTrue(self.maid.inactivity_timer.isActive())
-
-    def test_follow_stops_on_click_and_timeout(self):
-        with patch("src.ui.pet_activities.QCursor") as cursor:
-            start = self.maid.body_center_global().x()
-            cursor.pos.return_value = QPoint(start + 200, 10)
-            self.show.command({"mode": "follow"})
-            self.assertGreater(self.maid.body_center_global().x(), start)
-            self.assertTrue(self.controls.stop_button.isVisible())
-            QTest.mouseClick(self.maid, Qt.MouseButton.LeftButton)
-            self.assertFalse(self.show.active)
-            self.assertFalse(self.show.timer.isActive())
-            self.maid.play_action("idle")
-            self.show.command({"mode": "follow"})
-            self.show.follow_until = time.monotonic() - 1
-            self.show._advance()
-            self.assertEqual(self.maid.current_action, "idle")
-            self.assertFalse(self.show.active)
-
-    def test_follow_rests_at_window_edge_until_pointer_reverses(self):
-        with patch("src.ui.pet_activities.QCursor") as cursor:
-            area = self.maid.screen().availableGeometry()
-            cursor.pos.return_value = area.topLeft()
-            self.show.command({"mode": "follow"})
-            for _ in range(60):
-                self.show._advance()
-            self.assertEqual(self.maid.current_action, "idle")
-            movie = self.maid.current_movie
-            for _ in range(5):
-                self.show._advance()
-                self.assertIs(movie, self.maid.current_movie)
-            cursor.pos.return_value = area.topRight()
-            self.show._advance()
-            self.assertEqual(self.maid.current_action, "move")
-
-    def test_focus_and_game_from_same_request(self):
-        self.bar.input.setPlainText("猜拳我出布，然后计时提醒我喝水")
-        focus = self.manager.focus
-        start = {"operation": "start", "seconds": 60, "label": "喝水"}
-        self._send([("play_game", {"game": "rps", "hand": "布"}), ("focus_timer", start)])
-        self.assertIn("你的战绩", self.bar.transcript.text())
-        self.assertIn("喝水", self.controls.progress.text())
-        with self.assertRaises(ValueError):
-            focus.command(start)
-        self.controls.pause_button.click()
-        self.assertIn("已暂停", focus.status())
-        self.bar.close()
-        self.assertFalse(self.controls.clock.isActive())
-        self.bar.open()
-        self.controls.pause_button.click()
-        self.assertTrue(focus.timer.isActive())
-        focus.timer.start(10)
-        QTest.qWait(80)
-        self.assertFalse(focus.active)
-        self.assertIn("时间到啦！喝水", self.bar.transcript.text())
-        focus.command(start)
-        self.controls.cancel_button.click()
-        self.assertFalse(focus.active)
-
-    def test_invalid_commands_preserve_active_show(self):
-        self.show.command({"mode": "perform", "steps": ["smile"]})
-        for args in ({"mode": "perform", "steps": ["turn"] * 9}, {"mode": "follow", "seconds": -1},
-                     {"mode": "perform", "steps": ["die"]}):
-            with self.assertRaises(ValueError):
-                self.show.command(args)
-        self.assertEqual(self.maid.current_action, "smile")
-        self.controls.stop_button.click()
-        self.assertEqual(self.maid.current_action, "idle")
-
-    def test_show_and_timer_run_independently(self):
-        self.show.command({"mode": "perform", "steps": ["turn", "smile"]})
-        self.manager.focus.command({"operation": "start", "seconds": 60, "label": "起身休息" * 10})
-        APP.processEvents()
-        self.assertIn("表演", self.controls.progress.text())
-        self.assertIn(":", self.controls.progress.text())
-        self.controls.pause_button.click()
-        self.assertTrue(self.show.active)
-        self.controls.stop_button.click()
-        self.assertTrue(self.manager.focus.active)
-        self.manager.stop()
-        self.assertFalse(self.manager.focus.active)
-        self.assertFalse(self.controls.clock.isActive())
-
-    def test_tool_receipt_survives_failure_of_final_reply(self):
-        execute = self.client.complete_with_tools
-
-        def timeout(*args, **kwargs):
-            execute(*args, **kwargs)
-            raise companion_module.LLMError("模拟超时")
-
-        self.client.complete_with_tools = timeout
-        self.bar.input.setPlainText("一分钟后提醒我休息")
-        self._send([("focus_timer", {"operation": "start", "seconds": 60, "label": "休息"})])
-        self.assertTrue(self.manager.focus.active)
-        self.assertIn("✓ 休息", self.bar.transcript.text())
-        self.assertIn("模拟超时", self.bar.transcript.text())
-
-    def test_chat_only_gateway_hides_examples_but_preserves_local_controls(self):
-        self.client.supports_tools = False
-        self.bar._sync_state()
-        self.assertFalse(self.controls.isVisible())
-        self.assertIn("仅可聊天", self.bar.status_label.text())
-        self.manager.focus.command({"operation": "start", "seconds": 60})
-        self.assertTrue(self.controls.cancel_button.isVisible())
-        self.controls.cancel_button.click()
-        self.assertFalse(self.controls.isVisible())
-
-    def test_stop_cannot_be_undone_by_final_reply(self):
-        self.show.command({"mode": "perform", "steps": ["shout"]})
-        self.bar.input.setPlainText("停止表演")
-        self._send([("pet_show", {"mode": "stop"})])
-        self.assertEqual(self.maid.current_action, "idle")
-        self.assertFalse(self.show.active)
-
-    def test_timed_show_finishes_without_manual_advance(self):
-        self.show.command({"mode": "perform", "steps": ["turn"]})
-        QTest.qWait(600)
-        self.assertFalse(self.show.active)
-        self.assertEqual(self.maid.current_action, "idle")
-
-    def test_six_stickers_reach_bubble_and_chat_without_html_injection(self):
-        for key, (number, description) in STICKERS.items():
-            with self.subTest(sticker=key):
-                self.client.final_reply = json.dumps({"say": "再来<img src='x'>", "action": "idle", "sticker": key})
-                self.bar.input.setPlainText("发张表情")
-                self._send([])
-                bubble = self.maid.dialogue_system.current_bubble
-                self.assertEqual(bubble.sticker.accessibleName(), description)
-                self.assertFalse(bubble.sticker.pixmap().isNull())
-                self.assertIn(f"vivi-{number}.png", self.bar.transcript.text())
-                self.assertNotIn("<img src='x'>", self.bar.transcript.text())
-                QTest.mouseClick(bubble, Qt.MouseButton.LeftButton)
-                self.assertIn("&lt;img", bubble.label.text())
-        self.bar._apply_theme()
-        self.assertEqual(self.bar.transcript.text().count("<img "), 6)
-
-    def test_missing_sticker_falls_back_to_text(self):
-        with patch("src.ui.stickers.resource_path", return_value=Path("missing-vivi-sticker.png")):
-            self.client.final_reply = '{"say":"再来","action":"smile","sticker":"laugh"}'
-            self.bar.input.setPlainText("发张表情")
-            self._send([])
-            self.assertIsNone(self.maid.dialogue_system.current_bubble.sticker)
-            self.assertIn("再来", self.bar.transcript.text())
-            self.assertNotIn("<img ", self.bar.transcript.text())
 
 
 if __name__ == "__main__":

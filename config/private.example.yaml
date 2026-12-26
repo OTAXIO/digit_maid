@@ -30,7 +30,7 @@ notion_sync:
 # base_url 填服务商给的地址即可，末尾的 /v1 会自动去掉（SDK 自己拼 /v1/messages）。
 # 例：上海交大校内服务 base_url: https://models.sjtu.edu.cn/api/v1，model: deepseek-chat
 ai:
-  # 保存密钥后默认开启；写 false 彻底关闭（不发任何请求）
+  # 保存密钥后默认开启。写 false 关闭模型请求，仍可使用本机小游戏
   enabled: true
   base_url: https://api.deepseek.com/anthropic
   model: deepseek-v4-flash
@@ -48,6 +48,12 @@ ai:
   stickers: true
   # 追加在 agent.md 之后的个人设定，例如称呼、口癖；可以多行
   persona: ""
+  # 对话 → 指令 → 常用。每个名称对应一条本机指令，点选只填入，按 Enter 执行。
+  # 这里的文字不会加入模型提示词。可以增删、改名、调换顺序，改完重启桌宠。
+  shortcuts:
+    课间休息: "计时 5分钟 站起来走走"
+    庆功: "表演 转身 欢呼 微笑"
+    选午饭: "抽签 拉面，盖饭，饺子"
   # AI 工具权限（可选，仅在主人主动对话时生效，后台自主行动不会调用工具）
   tools:
     # 免 Key 联网搜索与读取公网网页
@@ -64,9 +70,9 @@ ai:
     open_app: true
     # 截取屏幕并保存图片
     screenshot: true
-    # 连续动作表演和限时跟随鼠标
+    # 连续动作表演和限时跟随鼠标。下面三项同时控制本机指令和模型工具
     performance: true
-    # 掷骰子、抛硬币、抽签和猜拳
+    # 掷骰子、抛硬币、抽签、猜拳、猜数字和战绩。关闭时一并隐藏本机游戏面板
     games: true
     # 本机专注计时和短时提醒
     focus_timer: true

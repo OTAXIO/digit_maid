@@ -15,7 +15,7 @@ EXAMPLES = (
 )
 
 
-class _ProgressLabel(QLabel):
+class ProgressLabel(QLabel):
     """活动切换会改变按钮所占宽度，布局完成后再按实际宽度省略中间文字。"""
 
     def __init__(self, parent):
@@ -45,13 +45,14 @@ class ChatActivities(QWidget):
         self.row.setContentsMargins(0, 0, 0, 0)
         self.row.setSpacing(6)
         self.examples = []
+        self.show_examples = True
         enabled = {spec.name for spec in companion.tool_runtime.enabled_specs}
         for tool, title, text in EXAMPLES:
             if tool in enabled:
                 button = self._button(title, lambda _, prompt=text: self._fill(prompt))
                 button.setToolTip(text)
                 self.examples.append(button)
-        self.progress = _ProgressLabel(self)
+        self.progress = ProgressLabel(self)
         self.row.addWidget(self.progress, 1)
         self.stop_button = self._button("停止", self.show_ctl.stop)
         self.pause_button = self._button("暂停", self._toggle_pause)
@@ -86,11 +87,11 @@ class ChatActivities(QWidget):
             self.editor.setFocus()
 
     def _toggle_pause(self):
-        self.focus.command({"operation": "resume" if self.focus.paused_ms else "pause"})
+        self.focus.command({"operation": "resume" if self.focus.paused_ms else "pause"}, local=True)
 
     def refresh(self):
         playing, timing = self.show_ctl.active, self.focus.active
-        can_start = self.examples and self.companion.available and self.companion.supports_tools
+        can_start = self.show_examples and self.examples and self.companion.available and self.companion.supports_tools
         self.setVisible(playing or timing or bool(can_start))
         for button in self.examples:
             button.setVisible(not playing and not timing)

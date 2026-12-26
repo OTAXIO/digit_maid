@@ -24,25 +24,27 @@ class FocusTimer(QObject):
         self.timer.timeout.connect(self._finish)
         self.paused_ms = 0
         self.label = ""
+        self._local_label = False
 
     @property
     def active(self):
         return self.timer.isActive() or self.paused_ms > 0
 
-    def status(self):
+    def status(self, *, public=False):
         if not self.active:
             return "当前没有倒计时"
         seconds = math.ceil((self.paused_ms or self.timer.remainingTime()) / 1000)
         state = "已暂停" if self.paused_ms else "剩余"
-        return f"{self.label} · {state} {seconds // 60:02d}:{seconds % 60:02d}"
+        label = "本机计时" if public and self._local_label else self.label
+        return f"{label} · {state} {seconds // 60:02d}:{seconds % 60:02d}"
 
-    def command(self, args):
+    def command(self, args, *, local=False):
         op = args.get("operation")
         if op == "status":
-            return self.status()
+            return self.status(public=not local)
         if op == "start":
             if self.active:
-                raise ValueError(f"已有倒计时，{self.status()}。请先确认是否取消。")
+                raise ValueError(f"已有倒计时，{self.status(public=not local)}。请先确认是否取消。")
             seconds = args.get("seconds")
             label = args.get("label", "专注")
             if type(seconds) is not int or not 1 <= seconds <= 10800:
@@ -50,6 +52,7 @@ class FocusTimer(QObject):
             if not isinstance(label, str) or not 1 <= len(label.strip()) <= 40:
                 raise ValueError("提醒内容需为 1 到 40 字。")
             self.label = " ".join(label.split())
+            self._local_label = local
             self.timer.start(seconds * 1000)
         elif op == "pause" and self.timer.isActive():
             self.paused_ms = max(1, self.timer.remainingTime())
@@ -59,11 +62,11 @@ class FocusTimer(QObject):
             self.paused_ms = 0
         elif op == "cancel" and self.active:
             self.stop()
-            return f"已取消「{self.label}」倒计时"
+            return "已取消本机计时" if self._local_label and not local else f"已取消「{self.label}」倒计时"
         else:
-            raise ValueError(f"无法执行该操作，{self.status()}")
+            raise ValueError(f"无法执行该操作，{self.status(public=not local)}")
         self.changed.emit()
-        return self.status()
+        return self.status(public=not local)
 
     def stop(self):
         self.timer.stop()
