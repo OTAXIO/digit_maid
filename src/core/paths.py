@@ -27,3 +27,17 @@ def config_path(filename: str) -> Path:
     if Path(filename).name != filename:
         raise ValueError("config filename must not contain path separators")
     return runtime_path("config", filename)
+
+
+def is_bundled_path(path: Path) -> bool:
+    """判断路径是否位于 PyInstaller 打包解压的只读 _MEIPASS 临时目录中。"""
+    if not getattr(sys, "frozen", False):
+        return False
+    bundle_root = getattr(sys, "_MEIPASS", None)
+    if not bundle_root:
+        return False
+    try:
+        Path(path).resolve().relative_to(Path(bundle_root).resolve())
+    except (OSError, ValueError):
+        return False
+    return True

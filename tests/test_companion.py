@@ -52,6 +52,14 @@ class ReplyParsingTests(unittest.TestCase):
         self.assertLessEqual(len(reply.say), 120)
         self.assertTrue(reply.say.endswith("…"))
 
+    def test_action_parenthetical_is_stripped_and_recovered(self):
+        reply = parse_reply('{"say": "看在你诚心求的份上！（动作：special）", "action": "special"}')
+        self.assertEqual((reply.say, reply.action), ("看在你诚心求的份上！", "special"))
+        plain = parse_reply("本小姐能帮你查资料。（动作: special）")
+        self.assertEqual((plain.say, plain.action), ("本小姐能帮你查资料。", "special"))
+        english = parse_reply("好的，马上办。(action: talk)")
+        self.assertEqual((english.say, english.action), ("好的，马上办。", "talk"))
+
 
 class ContextTests(unittest.TestCase):
     def test_context_mentions_time_todos_and_overdue(self):
@@ -94,6 +102,16 @@ class ContextTests(unittest.TestCase):
         self.assertEqual((reply.say, reply.action), ("", "walk"))
         self.assertEqual(parse_reply('{"say": "", "action": "fly"}').say, '{"say": "", "action": "fly"}')
 
+    def test_stickers_are_optional_and_allowlisted(self):
+        for invalid in (None, "none", "../x.png", "https://example.org/image.png", [], {}):
+            raw = json.dumps({"say": "好", "action": "smile", "sticker": invalid})
+            self.assertIsNone(parse_reply(raw).sticker)
+        self.assertEqual(parse_reply('{"say":"哈！","action":"cheer"}').sticker, "laugh")
+        self.assertEqual(parse_reply('{"say":"哈！","action":"cheer","sticker":"proud"}').sticker, "proud")
+        self.assertIsNone(parse_reply('{"say":"","action":"cheer","sticker":"proud"}').sticker)
+        self.assertIsNone(parse_reply(json.dumps({"say": "长" * 80, "action": "cheer"})).sticker)
+        self.assertIsNone(parse_reply('{"say":"好","action":[]}').action)
+
     def test_proactive_prompt_reports_speech_cooldown(self):
         now = datetime(2026, 1, 1, 9, 0)
         self.assertIn("say 必须留空", wrap_user_message(CompanionContext(now=now, speech_on_cooldown=True), None))
@@ -124,6 +142,8 @@ class AIConfigTests(unittest.TestCase):
 
     def test_defaults_point_to_deepseek(self):
         config = self.load("other: 1\n")
+        self.assertTrue(config["stickers"])
+        self.assertFalse(self.load("ai:\n  stickers: false\n")["stickers"])
         self.assertTrue(config["enabled"])
         self.assertEqual(config["base_url"], "https://api.deepseek.com/anthropic")
         self.assertEqual(config["model"], "deepseek-v4-flash")
@@ -244,7 +264,7 @@ class _FakeDialogue:
     def show_message(self, title, content, duration_ms=0):
         self.messages.append((title, content))
 
-    def say(self, content, duration_ms=0):
+    def say(self, content, duration_ms=0, sticker=None):
         self.messages.append(("维维美", content))
 
 
@@ -307,6 +327,19 @@ class CompanionManagerTests(unittest.TestCase):
         self.assertEqual(maid.played[-1], ("special", False))
         self.assertIn("[主人说]\n帮我加油", client.calls[0][-1]["content"])
         self.assertEqual(len(manager.memory), 1)
+
+    def test_stickers_disabled_or_proactive_keeps_text_and_action(self):
+        for enabled, user in [(False, True), (True, False)]:
+            manager, _, _ = self.make([], stickers=enabled)
+            replies = []
+            manager.reply_presented.connect(lambda reply, _, results=replies: results.append(reply))
+            manager._present(parse_reply('{"say":"好","action":"smile","sticker":"smug"}'), user)
+            self.assertEqual(replies[0].say, "好")
+            self.assertEqual(replies[0].action, "smile")
+            self.assertIsNone(replies[0].sticker)
+            self.assertNotIn('"sticker"', manager.proactive_system_prompt)
+            self.assertEqual('"sticker"' in manager.system_prompt, enabled)
+            manager.stop()
 
     def test_failure_is_reported_for_user_but_silent_when_proactive(self):
         manager, maid, _ = self.make([LLMError("请求超时"), LLMError("请求超时")])

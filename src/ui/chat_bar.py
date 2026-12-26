@@ -24,14 +24,16 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from src.ui.chat_activities import ChatActivities
+from src.ui.stickers import sticker_html
 from src.ui.theme import P, default_ui_font_family
 from src.ui.theme import chat_theme
 from src.ui.theme.widgets import character_badge
 
 SPEAKER = "维维美"
 MAX_INPUT_CHARS = 500
-MAX_TRANSCRIPT_ENTRIES = 8
-MAX_TRANSCRIPT_HEIGHT = 220
+MAX_TRANSCRIPT_ENTRIES = 12
+MAX_TRANSCRIPT_HEIGHT = 300
 SHADOW_MARGIN = 22
 CARD_RADIUS = 18
 POSITION_KEY = "ui/chat_bar_anchor"  # 拖动后的位置：左边缘 x 和输入框底边 y
@@ -124,7 +126,8 @@ class ChatBar(QWidget):
         self.companion = companion
         self.anchor_widget = anchor_widget
         self.settings = settings if settings is not None else QSettings("DigitMaid", "DigitMaid")
-        self.entries: list[tuple[str, str]] = []
+        self.entries: list[tuple[str, str, str | None]] = []
+        self._tool_status = ""
         self._drag_offset = None
         self.colors = chat_theme.chat_colors()
         self.setWindowTitle("维维美 · 对话")
@@ -138,6 +141,12 @@ class ChatBar(QWidget):
         companion.reply_presented.connect(self._on_reply)
         companion.request_failed.connect(self._on_failed)
         companion.busy_changed.connect(self._sync_state)
+        tool_status_signal = getattr(companion, "tool_status_changed", None)
+        if tool_status_signal is not None:
+            tool_status_signal.connect(self._on_tool_status)
+        tool_events_signal = getattr(companion, "tool_events_recorded", None)
+        if tool_events_signal is not None:
+            tool_events_signal.connect(self._on_tool_events)
 
     # ---------- 构建 ----------
     def _font(self, pixel_size, bold=False):
@@ -207,6 +216,10 @@ class ChatBar(QWidget):
         self.send_button.setToolTip("发送（Enter）")
         self.send_button.clicked.connect(self.submit)
         row.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignBottom)
+        self.activities = None
+        if hasattr(self.companion, "pet_show"):
+            self.activities = ChatActivities(self.companion, self.input, self)
+            outer.addWidget(self.activities)
         outer.addWidget(self.field)
 
         self.hint = QLabel("Enter 发送 · Shift+Enter 换行 · Esc 退出 · 拖动空白处移动", self)
@@ -260,6 +273,8 @@ class ChatBar(QWidget):
             f"QPushButton:pressed {{ background: {P.accent_pressed}; }}"
             f"QPushButton:disabled {{ background: {c.disabled_bg}; color: {c.disabled_fg}; }}"
         )
+        if self.activities is not None:
+            self.activities.apply_theme(c)
         self._render_transcript(reposition=False)
         self.update()
 
@@ -285,27 +300,52 @@ class ChatBar(QWidget):
     def _on_reply(self, reply, from_user):
         # 自主行动的台词不进对话记录：对话模式期间本来也不会触发。
         if from_user and reply.say:
-            self._append(SPEAKER, reply.say)
+            self._append(SPEAKER, reply.say, reply.sticker)
 
     def _on_failed(self, error):
+        self._tool_status = ""
         self._append("error", error)
 
-    def _append(self, role, text):
-        self.entries.append((role, text))
+    def _on_tool_status(self, status):
+        self._tool_status = str(status or "").strip()
+        self._sync_state()
+
+    def _on_tool_events(self, events):
+        if not events:
+            return
+        lines = []
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            summary = str(event.get("summary", "")).strip()
+            if not summary:
+                continue
+            mark = "✓" if event.get("ok") else "×"
+            lines.append(f"{mark} {summary}")
+        if lines:
+            self._append("tool", "\n".join(lines))
+
+    def _append(self, role, text, sticker=None):
+        self.entries.append((role, text, sticker))
         del self.entries[:-MAX_TRANSCRIPT_ENTRIES]
         self._render_transcript()
 
     def _render_transcript(self, reposition=True):
         c = self.colors
         rows = []
-        for role, text in self.entries:
+        for role, text, sticker in self.entries:
             body = html.escape(text).replace("\n", "<br>")
             if role == "user":
                 rows.append(f'<p style="margin:0 0 8px 0"><span style="color:{c.faint}">你</span>'
                             f'&nbsp;&nbsp;<span style="color:{c.secondary}">{body}</span></p>')
+            elif role == "tool":
+                rows.append(f'<p style="margin:0 0 8px 0;font-size:12px;color:{c.faint}">{body}</p>')
             elif role == "error":
                 rows.append(f'<p style="margin:0 0 8px 0;color:{c.error}">没有收到回复：{body}</p>')
             else:
+                image = sticker_html(sticker)
+                if image:
+                    body += "&nbsp;&nbsp;" + image
                 rows.append(f'<p style="margin:0 0 8px 0"><span style="color:{c.name_accent};font-weight:600">'
                             f'{SPEAKER}</span>&nbsp;&nbsp;<span style="color:{c.text}">{body}</span></p>')
         self.transcript.setText("".join(rows))
@@ -321,10 +361,15 @@ class ChatBar(QWidget):
         if not available:
             self.status_label.setText(f"不可用：{self.companion.status} · 设置 → AI 设置")
         elif busy:
-            self.status_label.setText("正在思考……")
+            self.status_label.setText(self._tool_status or "正在思考……")
+        elif not getattr(self.companion, "supports_tools", True):
+            self.status_label.setText("当前接口仅可聊天和做单个动作")
         else:
+            self._tool_status = ""
             self.status_label.setText(self.companion.config.get("model", ""))
         self.input.setReadOnly(not available)
+        if self.activities is not None:
+            self.activities.refresh()
         self.send_button.setEnabled(available and not busy and bool(self.input.toPlainText().strip()))
 
     # ---------- 位置 ----------

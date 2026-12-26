@@ -30,6 +30,11 @@ actions:
   die: die
   think: think
   talk: cheer, smile
+  # 表演可单独点名这些表情。
+  cheer: cheer
+  smile: smile
+  angry: angry
+  shout: shout
 
 loops:
   idle: true

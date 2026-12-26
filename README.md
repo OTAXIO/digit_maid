@@ -21,6 +21,10 @@ python -m src
 
 在 `设置 → AI 设置 → 设置密钥` 填入 DeepSeek 的 API Key 后，点菜单里的「对话」就能和她聊天；她也会自己散步、坐下、打瞌睡，偶尔结合时间和待办说一句（开口有冷却，不会话多）。角色的言行习惯写在 `config/agent.md`，可以直接修改。通过官方 `anthropic` SDK 调用 Anthropic 兼容接口，换成其他服务商只需改 `config/private.yaml` 的 `ai.base_url` 和 `ai.model`。密钥只加密保存在本机，详见[使用手册](Others/docs/USER_GUIDE.md#ai-对话可选)。
 
+维维美默认叫你「博士」。试试问她「刚才是谁说自己绝不会输的？」。她可以从 [PRTS 收录的维维美套组](https://prts.wiki/w/表情套组#特殊获取) 里挑一张表情，配在头顶气泡和聊天记录中。图片从本地加载，在 `config/private.yaml` 的 `ai` 下设置 `stickers: false` 可以关闭。
+
+使用支持工具调用的模型时，点输入框上方的玩法按钮就能填入示例，改好后按 Enter 发送。试试「走到中间，转身、欢呼，再坐下」「跟着我的鼠标走 20 秒」「陪我猜拳，我出布」或「25 分钟后提醒我站起来」。点击桌宠可以随时打断表演和跟随，计时可以单独暂停、继续或取消。
+
 - [完整中文使用手册](Others/docs/USER_GUIDE.md)：安装、操作、配置、备份与故障排查。
 - [安装包下载指南](Others/docs/DOWNLOAD_GUIDE.md)：Windows、macOS 和 Linux 的安装方式。
 - [开发维护指南](Others/docs/ARCHITECTURE.md)：目录职责、扩展方法、中文批注约定、测试与打包。
@@ -68,6 +72,6 @@ python Others/tools/preview_ui.py
 
 预览工具只使用内存样例，不读取或修改个人待办；输出放在 `Others/docs/images/`。Linux CI 可设置 `QT_QPA_PLATFORM=offscreen`。
 
-运行依赖只有 PyQt6。YAML 使用受限解析器，外部启动项必须在菜单白名单内；待办 JSON 有容量限制，并以原子替换方式保存。更多边界说明见维护指南。
+桌宠界面使用 PyQt6，AI 对话使用 `anthropic` SDK。YAML 使用受限解析器，外部启动项必须在菜单白名单内。待办 JSON 有容量限制，并以原子替换方式保存。更多边界说明见维护指南。
 
 角色与游戏相关美术权益归原权利方所有。本项目及预览图为非官方二次创作，不代表官方产品。

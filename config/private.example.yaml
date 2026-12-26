@@ -44,8 +44,40 @@ ai:
   quiet_hours: "23:30-08:00"
   # 是否把待办标题发给模型（用于提醒和闲聊）
   share_todos: true
+  # 允许维维美在主动对话的气泡和聊天记录中配上表情包
+  stickers: true
   # 追加在 agent.md 之后的个人设定，例如称呼、口癖；可以多行
   persona: ""
+  # AI 工具权限（可选，仅在主人主动对话时生效，后台自主行动不会调用工具）
+  tools:
+    # 免 Key 联网搜索与读取公网网页
+    web_search: true
+    # 查询日程/待办（关闭 share_todos 时自动一并关闭）
+    todo_read: true
+    # 新增、修改、标记完成日程/待办（直接执行）
+    todo_write: true
+    # 删除日程/待办
+    todo_delete: true
+    # 删除日程前弹窗请主人确认（建议保持 true）
+    confirm_todo_delete: true
+    # 启动菜单里已配置好的软件（仅白名单应用）
+    open_app: true
+    # 截取屏幕并保存图片
+    screenshot: true
+    # 连续动作表演和限时跟随鼠标
+    performance: true
+    # 掷骰子、抛硬币、抽签和猜拳
+    games: true
+    # 本机专注计时和短时提醒
+    focus_timer: true
+  # 免 Key 联网搜索设置（可选）
+  web_search:
+    # auto：优先 Bing（国内直连可用），无结果或失败时自动回退 DuckDuckGo；也可填 bing / duckduckgo
+    provider: auto
+    # 单次搜索返回条数，1–8
+    max_results: 5
+    # 单次请求超时（秒），3–30
+    timeout_seconds: 12
 
 # 个人菜单（可选）：与 config/menu.yaml 的 menus 结构相同，启动时合并。
 # 同名启动项会把这里的路径排在前面优先尝试；也可以新增自己的分类和启动项。

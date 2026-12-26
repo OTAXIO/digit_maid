@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Sequence
 
 _anthropic = None
 
@@ -72,8 +72,13 @@ class LLMClient:
         self.model = model
         self.max_tokens = max_tokens
         # 桌宠只需要一两句短回复：默认关闭思考模式以降低延迟和费用。
-        # 部分兼容网关不认识 thinking 参数，被拒一次后就不再发送。
+        # 部分兼容网关不认识 thinking 或 tools 参数，被拒一次后自动降级，不再重复发送。
         self._send_thinking = True
+        self._supports_tools = True
+
+    @property
+    def supports_tools(self):
+        return self._supports_tools
 
     def _sdk_client(self):
         if self._client is None:
@@ -84,28 +89,156 @@ class LLMClient:
             self._client = anthropic.Anthropic(**self._client_options, max_retries=1)
         return self._client
 
-    def _create(self, system, messages):
-        options = {"thinking": {"type": "disabled"}} if self._send_thinking else {}
+    def _create(self, system, messages, *, tools=None, max_tokens=None):
+        options: dict[str, Any] = {}
+        if self._send_thinking:
+            options["thinking"] = {"type": "disabled"}
+        if tools and self._supports_tools:
+            options["tools"] = list(tools)
         return self._sdk_client().messages.create(
-            model=self.model, max_tokens=self.max_tokens, system=system, messages=messages, **options)
+            model=self.model,
+            max_tokens=max_tokens or self.max_tokens,
+            system=system,
+            messages=messages,
+            **options,
+        )
 
-    def complete(self, system: str, messages: list[dict[str, str]]) -> str:
+    def _call_with_fallback(self, system, messages, *, tools=None, max_tokens=None):
         try:
             try:
-                response = self._create(system, messages)
+                return self._create(system, messages, tools=tools, max_tokens=max_tokens)
             except Exception as exc:
-                if not (self._send_thinking and _sdk() is not None and isinstance(exc, _sdk().BadRequestError)):
+                sdk = _sdk()
+                is_bad_request = sdk is not None and isinstance(exc, sdk.BadRequestError)
+                if not is_bad_request:
                     raise
-                self._send_thinking = False
-                response = self._create(system, messages)
+                if self._send_thinking:
+                    self._send_thinking = False
+                    try:
+                        return self._create(system, messages, tools=tools, max_tokens=max_tokens)
+                    except Exception as retry_exc:
+                        if not (tools and self._supports_tools and isinstance(retry_exc, sdk.BadRequestError)):
+                            raise
+                        self._supports_tools = False
+                        return self._create(system, messages, tools=None, max_tokens=max_tokens)
+                if tools and self._supports_tools:
+                    self._supports_tools = False
+                    return self._create(system, messages, tools=None, max_tokens=max_tokens)
+                raise
         except LLMError:
             raise
         except Exception as exc:  # SDK 与网络层的所有异常统一转成可展示的原因
             raise LLMError(_describe_error(exc)) from None
-        # 只取文字块；兼容服务可能附带 thinking 等其他类型的块。
-        text = "".join(
-            getattr(block, "text", "") for block in response.content if getattr(block, "type", "") == "text"
+
+    @staticmethod
+    def _extract_text(response) -> str:
+        return "".join(
+            getattr(block, "text", "")
+            for block in (getattr(response, "content", None) or ())
+            if getattr(block, "type", "") == "text"
         ).strip()
+
+    @staticmethod
+    def _extract_tool_uses(response) -> list[dict[str, Any]]:
+        calls: list[dict[str, Any]] = []
+        for block in getattr(response, "content", None) or ():
+            if getattr(block, "type", "") != "tool_use":
+                continue
+            call_id = str(getattr(block, "id", "") or "").strip()
+            name = str(getattr(block, "name", "") or "").strip()
+            raw_input = getattr(block, "input", None)
+            args = raw_input if isinstance(raw_input, dict) else {}
+            if call_id and name:
+                calls.append({"id": call_id, "name": name, "input": args})
+        return calls
+
+    @staticmethod
+    def _serialize_assistant_blocks(response) -> list[dict[str, Any]]:
+        serialized: list[dict[str, Any]] = []
+        for block in getattr(response, "content", None) or ():
+            kind = getattr(block, "type", "")
+            if kind == "text":
+                text = getattr(block, "text", "")
+                if text:
+                    serialized.append({"type": "text", "text": text})
+            elif kind == "tool_use":
+                call_id = str(getattr(block, "id", "") or "").strip()
+                name = str(getattr(block, "name", "") or "").strip()
+                raw_input = getattr(block, "input", None)
+                args = raw_input if isinstance(raw_input, dict) else {}
+                if call_id and name:
+                    serialized.append({"type": "tool_use", "id": call_id, "name": name, "input": args})
+        return serialized
+
+    def complete(self, system: str, messages: list[dict[str, Any]]) -> str:
+        response = self._call_with_fallback(system, messages)
+        text = self._extract_text(response)
         if not text:
             raise LLMError("模型没有返回文字内容")
         return text
+
+    def complete_with_tools(
+        self,
+        system: str,
+        messages: list[dict[str, Any]],
+        *,
+        tools: Sequence[dict[str, Any]],
+        execute_tool: Callable[[str, dict[str, Any]], tuple[bool, str, str]],
+        max_rounds: int = 5,
+        on_tool_start: Optional[Callable[[str, dict[str, Any]], None]] = None,
+        on_tool_done: Optional[Callable[[str, bool, str], None]] = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """执行带工具调用的多轮对话；返回 (最终回复文本, 工具执行回执列表)。
+
+        execute_tool(name, args) 返回 (ok, short_summary, tool_result_content)。
+        """
+        if not tools or not self._supports_tools:
+            return self.complete(system, messages), []
+
+        # 工具调用与搜索总结需要更大的输出空间，保底 1024 token。
+        effective_max_tokens = max(self.max_tokens, 1024)
+        working_messages: list[dict[str, Any]] = list(messages)
+        events: list[dict[str, Any]] = []
+        rounds = max(1, int(max_rounds))
+
+        for round_index in range(rounds + 1):
+            round_tools = tools if (round_index < rounds and self._supports_tools) else None
+            response = self._call_with_fallback(
+                system, working_messages, tools=round_tools, max_tokens=effective_max_tokens
+            )
+            tool_uses = self._extract_tool_uses(response) if round_tools else []
+            if not tool_uses:
+                text = self._extract_text(response)
+                if not text:
+                    raise LLMError("模型没有返回文字内容")
+                return text, events
+
+            assistant_blocks = self._serialize_assistant_blocks(response)
+            if not assistant_blocks:
+                raise LLMError("模型工具调用响应为空")
+            working_messages.append({"role": "assistant", "content": assistant_blocks})
+
+            tool_results: list[dict[str, Any]] = []
+            for call in tool_uses:
+                name = call["name"]
+                args = call["input"]
+                if on_tool_start is not None:
+                    on_tool_start(name, args)
+                try:
+                    ok, summary, content = execute_tool(name, args)
+                except Exception as exc:
+                    ok, summary, content = False, f"{name} 执行失败", f"工具执行异常：{type(exc).__name__}"
+                events.append({"tool": name, "ok": bool(ok), "summary": str(summary)})
+                if on_tool_done is not None:
+                    on_tool_done(name, bool(ok), str(summary))
+                result_block: dict[str, Any] = {
+                    "type": "tool_result",
+                    "tool_use_id": call["id"],
+                    "content": str(content),
+                }
+                if not ok:
+                    result_block["is_error"] = True
+                tool_results.append(result_block)
+            working_messages.append({"role": "user", "content": tool_results})
+
+        raise LLMError("模型连续调用工具过多，未生成最终回答")

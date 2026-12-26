@@ -32,12 +32,12 @@ class MaidWindow(QWidget):
         self.default_maid_width = 85
         self.default_maid_height = 85
         # 脚底中心相对窗口左上角的位置；切换动作/缩放/翻转时保持脚底在屏幕上不动。
-        self._anchor_offset = (self.default_maid_width / 2.0, float(self.default_maid_height))
+        self._anchor_offset = (self.default_maid_width // 2, self.default_maid_height)
         self.current_clip = None
         self.is_flipped = False
         
         self.initUI()
-        self.offset = QPoint()
+        self._drag_anchor_offset = QPoint()
         
         # 资源目录
         self.root_dir = str(runtime_root())
@@ -535,17 +535,15 @@ class MaidWindow(QWidget):
             anchor = self._anchor_global()
         _, width, height, anchor_x, anchor_y = self._clip_layout()
         screen_geo = self._screen_geometry(anchor.toPoint())
-        new_x = int(round(anchor.x() - anchor_x))
-        new_y = int(round(anchor.y() - anchor_y))
-        # 横向允许角色画布超出屏幕，但脚底必须留在屏幕内；纵向脚底不能低于地面。
-        min_x = screen_geo.left() - int(anchor_x) if self._edge_hidden else screen_geo.left()
-        max_x = screen_geo.right() - width + 1
+        # 窗口只能移动整像素。先对齐脚底，再减去偏移，避免换动作后离地一像素。
+        self._anchor_offset = (round(anchor_x), round(anchor_y))
+        new_x = round(anchor.x()) - self._anchor_offset[0]
+        new_y = round(anchor.y()) - self._anchor_offset[1]
         if not self._edge_hidden:
-            new_x = max(min_x, min(new_x, max_x))
-        new_y = min(new_y, screen_geo.bottom() - int(round(anchor_y)))
+            new_x = max(screen_geo.left(), min(new_x, screen_geo.right() - width + 1))
+        new_y = min(new_y, screen_geo.bottom() - self._anchor_offset[1])
         new_y = max(screen_geo.top(), new_y)
 
-        self._anchor_offset = (anchor_x, anchor_y)
         self.setFixedSize(width, height)
         self.move(new_x, new_y)
 
@@ -672,12 +670,12 @@ class MaidWindow(QWidget):
         if not self._custom_scale_adjusting:
             return True, "已取消（没有未保存的自定义调整）"
 
+        # 在预览状态内还原，取消操作不应写入持久化设置。
+        ok, _ = self.set_maid_scale_factor(self._custom_scale_backup)
         self._custom_scale_adjusting = False
         if hasattr(self, "menu_controller"):
             self.menu_controller.set_custom_scale_adjusting(False)
         self._scale_preview_tip_timer.stop()
-        backup = float(self._custom_scale_backup)
-        ok, _ = self.set_maid_scale_factor(backup)
         if not getattr(self, "menu_interact_mode", False) and self.current_action == "idle":
             self._reset_inactivity_timer()
         if ok:
@@ -1141,7 +1139,10 @@ class MaidWindow(QWidget):
         if deadline is None:
             return
 
-        if time.monotonic() + 0.05 < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining > 0.05:
+            # Qt 粗略计时器可能提前唤醒；单次计时器直接返回会永久丢失下一次待机。
+            self.inactivity_timer.start(math.ceil(remaining * 1000))
             return
 
         self._inactivity_deadline = None
@@ -1266,7 +1267,7 @@ class MaidWindow(QWidget):
     def _bottom_y_limit(self):
         # 脚底正好落在可用区域底边（任务栏上沿）时窗口的 y。
         screen_geo = self._screen_geometry(self._anchor_global().toPoint())
-        return screen_geo.bottom() - int(round(self._anchor_offset[1]))
+        return screen_geo.bottom() - self._anchor_offset[1]
 
     def _is_at_bottom_boundary(self, y=None, tolerance=1):
         if y is None:
@@ -1293,7 +1294,7 @@ class MaidWindow(QWidget):
 
     def _bottom_overlap_px(self):
         # 窗口在脚底以下的部分（阴影和画布留白）允许压在任务栏上。
-        return max(0, self.height() - int(round(self._anchor_offset[1])))
+        return max(0, self.height() - self._anchor_offset[1])
 
     def _request_context_menu(self, global_pos, source="mouse"):
         if source == "context":
@@ -1472,6 +1473,7 @@ class MaidWindow(QWidget):
         companion = getattr(self, "companion", None)
         if companion is not None:
             companion.note_interaction()
+            companion.pet_show.stop()
         if self._edge_hidden:
             if event.button() == Qt.MouseButton.LeftButton:
                 self._wake_from_edge_hidden_mode()
@@ -1494,7 +1496,8 @@ class MaidWindow(QWidget):
                 if getattr(self.maid_actions.circular_menu, "isVisible", lambda: False)():
                     self.maid_actions.circular_menu.close_menu()
 
-            self.offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            # 不同动作的透明留白和翻转偏移不同，拖动始终以脚底为参照。
+            self._drag_anchor_offset = self._anchor_global().toPoint() - event.globalPosition().toPoint()
             self._is_dragging = False
             self._left_button_down = True
             if self._is_falling:
@@ -1589,26 +1592,20 @@ class MaidWindow(QWidget):
                 
                 # 计算拖拽位置；按光标所在屏幕限制范围，多显示器之间可以拖过去
                 cursor = event.globalPosition().toPoint()
-                new_pos = cursor - self.offset
+                feet = cursor + self._drag_anchor_offset
                 screen_geo = self._screen_geometry(cursor)
-                anchor_y = int(round(self._anchor_offset[1]))
-                new_x = max(screen_geo.left(), min(new_pos.x(), screen_geo.right() - self.width() + 1))
-                new_y = max(screen_geo.top(), min(new_pos.y(), screen_geo.bottom() - anchor_y))
-                
-                # 判断水平移动方向，如果向左移动则翻转
-                is_moving_left = new_x < self.pos().x()
-                is_moving_right = new_x > self.pos().x()
-                at_bottom = self._is_at_bottom_boundary(y=new_y)
+                dx = feet.x() - self._anchor_global().toPoint().x()
+                at_bottom = feet.y() >= screen_geo.bottom() - 1
                 desired_action = "move" if at_bottom else "sweat"
-                
+
                 if self.current_action != desired_action:
-                    self.play_action(desired_action, is_flipped=is_moving_left)
+                    self.play_action(desired_action, is_flipped=dx < 0 if dx else None)
                 else:
-                    if is_moving_left and not getattr(self, "is_flipped", False):
-                        self.play_action(desired_action, is_flipped=True)
-                    elif is_moving_right and getattr(self, "is_flipped", False):
-                        self.play_action(desired_action, is_flipped=False)
-                
+                    self._set_facing_by_direction(dx)
+
+                anchor_x, anchor_y = self._anchor_offset
+                new_x = max(screen_geo.left(), min(feet.x() - anchor_x, screen_geo.right() - self.width() + 1))
+                new_y = max(screen_geo.top(), min(feet.y(), screen_geo.bottom()) - anchor_y)
                 self.move(new_x, new_y)
 
     def mouseReleaseEvent(self, event):

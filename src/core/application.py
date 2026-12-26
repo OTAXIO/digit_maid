@@ -10,6 +10,7 @@ from PyQt6.QtCore import QSharedMemory
 from PyQt6.QtGui import QFont, QIcon
 from PyQt6.QtWidgets import QApplication
 
+from src.config.base import preload_bundled_configs
 from src.core.paths import resource_path, runtime_root
 from src.ui.maid_window import MaidWindow
 from src.ui.theme import default_ui_font_family
@@ -52,6 +53,7 @@ def _make_console_output_safe() -> None:
 
 def run(argv: Optional[Sequence[str]] = None) -> int:
     _make_console_output_safe()
+    preload_bundled_configs()
     print(f"启动 Digit Maid... (Root: {runtime_root()})")
     app = create_application(argv)
 

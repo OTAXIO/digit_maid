@@ -499,7 +499,7 @@ class MaidActions:
 
         if menu_style == "circular":
             self._set_list_menu_open_state(False)
-            self.show_circular_menu(global_pos)
+            self.show_circular_menu(global_pos, theme=theme)
             return
 
         self._set_circular_menu_open_state(False)
@@ -514,7 +514,7 @@ class MaidActions:
         menu.setStyleSheet(list_menu_style(scale))
 
         menu_config = self._read_menu_config()
-        action_chat = QAction('对话', self.parent)
+        action_chat = QAction('对话', menu)
         action_chat.triggered.connect(self.open_ai_chat)
         menu.addAction(action_chat)
         menu.addSeparator()
@@ -523,7 +523,7 @@ class MaidActions:
         populate_qmenu(
             app_menu,
             menu_config.applications,
-            action_parent=self.parent,
+            action_parent=menu,
             launch_handler=self.do_open_app,
             action_handlers={},
         )
@@ -534,12 +534,12 @@ class MaidActions:
         populate_qmenu(
             tool_menu,
             menu_config.tools,
-            action_parent=self.parent,
+            action_parent=menu,
             launch_handler=self.do_open_tool,
             action_handlers=self._list_tool_handlers(),
         )
 
-        action_todo = QAction('待办', self.parent)
+        action_todo = QAction('待办', menu)
         action_todo.triggered.connect(self.show_todo_panel)
         menu.addAction(action_todo)
 
@@ -549,25 +549,25 @@ class MaidActions:
         for label, handler in (("设置密钥", self.configure_ai_key),
                                (self._ai_autonomy_label(), self.toggle_ai_autonomy),
                                ("查看状态", self.show_ai_status)):
-            action = QAction(label, self.parent)
+            action = QAction(label, menu)
             action.triggered.connect(lambda checked=False, h=handler: h())
             ai_menu.addAction(action)
 
         scale_menu = settings_menu.addMenu("大小调整")
 
-        action_scale_reset = QAction('还原原大小', self.parent)
+        action_scale_reset = QAction('还原原大小', menu)
         action_scale_reset.triggered.connect(
             lambda checked: self._apply_maid_scale(1.0, "已还原原大小")
         )
         scale_menu.addAction(action_scale_reset)
 
-        action_scale_up = QAction('放大1.5倍', self.parent)
+        action_scale_up = QAction('放大1.5倍', menu)
         action_scale_up.triggered.connect(
             lambda checked: self._apply_maid_scale(1.5, "已放大到 1.5 倍")
         )
         scale_menu.addAction(action_scale_up)
 
-        action_scale_down = QAction('缩小为0.6倍', self.parent)
+        action_scale_down = QAction('缩小为0.6倍', menu)
         action_scale_down.triggered.connect(
             lambda checked: self._apply_maid_scale(0.6, "已缩小到 0.6 倍")
         )
@@ -582,21 +582,21 @@ class MaidActions:
 
         custom_scale_menu.aboutToShow.connect(enter_custom_scale_mode)
 
-        action_scale_custom_confirm = QAction('保存', self.parent)
+        action_scale_custom_confirm = QAction('保存', menu)
         action_scale_custom_confirm.triggered.connect(lambda checked: self._confirm_custom_scale_adjustment())
         custom_scale_menu.addAction(action_scale_custom_confirm)
 
-        action_scale_custom_cancel = QAction('返回', self.parent)
+        action_scale_custom_cancel = QAction('返回', menu)
         action_scale_custom_cancel.triggered.connect(lambda checked: self._cancel_custom_scale_adjustment())
         custom_scale_menu.addAction(action_scale_custom_cancel)
 
-        action_startup = QAction('开机自启动', self.parent)
+        action_startup = QAction('开机自启动', menu)
         action_startup.setCheckable(True)
         action_startup.setChecked(startup.is_startup_enabled())
         action_startup.triggered.connect(lambda checked: self.toggle_startup(checked))
         settings_menu.addAction(action_startup)
 
-        action_always_on_top = QAction('始终置顶', self.parent)
+        action_always_on_top = QAction('始终置顶', menu)
         action_always_on_top.setCheckable(True)
         action_always_on_top.setChecked(self._is_always_on_top_enabled())
         action_always_on_top.triggered.connect(lambda checked: self.toggle_always_on_top(checked))
@@ -608,7 +608,7 @@ class MaidActions:
         fall_mode_group = QActionGroup(fall_mode_menu)
         fall_mode_group.setExclusive(True)
         for mode_key, mode_label in self.FALL_MODE_LABELS.items():
-            mode_action = QAction(mode_label, self.parent)
+            mode_action = QAction(mode_label, menu)
             mode_action.setCheckable(True)
             mode_action.setChecked(mode_key == current_mode)
             mode_action.triggered.connect(lambda checked, m=mode_key: checked and self._set_fall_mode(m))
@@ -621,19 +621,19 @@ class MaidActions:
         idle_mode_group = QActionGroup(idle_mode_menu)
         idle_mode_group.setExclusive(True)
         for mode_key, mode_label in self.IDLE_MODE_LABELS.items():
-            mode_action = QAction(mode_label, self.parent)
+            mode_action = QAction(mode_label, menu)
             mode_action.setCheckable(True)
             mode_action.setChecked(mode_key == current_idle_mode)
             mode_action.triggered.connect(lambda checked, m=mode_key: checked and self._set_idle_mode(m))
             idle_mode_group.addAction(mode_action)
             idle_mode_menu.addAction(mode_action)
         
-        action_quit = QAction('退出', self.parent)
+        action_quit = QAction('退出', menu)
         action_quit.triggered.connect(self.trigger_quit)
         menu.addAction(action_quit)
 
         # 添加 15 秒无操作自动关闭
-        menu_timer = QTimer(self.parent)
+        menu_timer = QTimer(menu)
         menu_timer.setSingleShot(True)
         menu_timer.timeout.connect(menu.close)
         
@@ -658,41 +658,36 @@ class MaidActions:
                 
         menu_filter = MenuEventFilter(menu)
         menu.installEventFilter(menu_filter)
+        for submenu in menu.findChildren(QMenu):
+            submenu.installEventFilter(menu_filter)
         menu_timer.start(15000)
 
         self._set_list_menu_open_state(True)
         try:
             QTimer.singleShot(0, menu.raise_)
             menu.exec(self._shift_menu_anchor_up(global_pos))
-
-            if getattr(self.parent, "is_dying", False):
-                return
-
-            if getattr(self.parent, "_custom_scale_adjusting", False):
-                # 预览态下若菜单意外关闭，不要回 idle；保持交互态，允许继续滚轮调节后再手动保存/退出
-                self.parent.menu_interact_mode = True
-                self.parent.play_action("interact", force_loop=True)
-                if hasattr(self.parent, "force_on_top"):
-                    self.parent.force_on_top()
-                return
-
-            if self._is_todo_panel_visible():
-                self._set_todo_panel_open_state(True)
-                self.parent.menu_interact_mode = True
-                self.parent.play_action("interact", force_loop=True)
-                if hasattr(self.parent, "force_on_top"):
-                    self.parent.force_on_top()
-                return
-
-            # 阻塞调用结束，手动恢复桌宠的状态
-            self.parent.menu_interact_mode = False
-            self.parent.play_action("idle")
-            if hasattr(self.parent, "force_on_top"):
-                self.parent.force_on_top()
         finally:
+            menu_timer.stop()
+            menu.deleteLater()
+            # 恢复待机前先释放菜单锁，否则待机计时器会被权限检查拦截。
             self._set_list_menu_open_state(False)
 
-    def show_circular_menu(self, global_pos):
+        if getattr(self.parent, "is_dying", False):
+            return
+        # 按 Esc 或点空白处关闭后，列表中的保存／返回按钮已无法再操作。
+        if getattr(self.parent, "_custom_scale_adjusting", False):
+            self._cancel_custom_scale_adjustment()
+        if self._is_todo_panel_visible():
+            self._set_todo_panel_open_state(True)
+            self.parent.menu_interact_mode = True
+            self.parent.play_action("interact", force_loop=True)
+        elif not getattr(self.parent, "_keyboard_control_mode", False):
+            self.parent.menu_interact_mode = False
+            self.parent.play_action("idle")
+        if hasattr(self.parent, "force_on_top"):
+            self.parent.force_on_top()
+
+    def show_circular_menu(self, global_pos, *, theme=None):
         """用半圆形菜单展开相同的选项"""
         if not self.can_open_menu():
             return False
@@ -782,7 +777,8 @@ class MaidActions:
         self.circular_menu = CircularMenuWidget(
             items=top_items,
             center_pos=center_point,
-            on_close_callback=lambda: self.on_circular_menu_closed(),
+            on_close_callback=self.on_circular_menu_closed,
+            theme=theme,
             menu_scale=self._menu_scale_from_maid_scale(getattr(self.parent, "user_scale", 1.0)),
             parent=self.parent
         )
@@ -792,6 +788,7 @@ class MaidActions:
         self._set_circular_menu_open_state(True)
         
     def on_circular_menu_closed(self):
+        self.circular_menu = None
         self._set_circular_menu_open_state(False)
         if getattr(self.parent, "is_dying", False):
             return

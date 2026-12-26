@@ -57,7 +57,12 @@ def radial_layout(center, bounds, count, scale=1.0, base_size=70):
         radius = 120 if count == 1 else max(
             120, (base_size + 14) / (2 * math.sin(sweep / (2 * (count - 1))))
         )
+        # 弧度递减时半径只增不减。已容纳原尺寸后，仅同半径的更优方向值得比较。
+        if best is not None and best[1] == requested and radius > best[0][1]:
+            break
         for direction, (middle, order) in enumerate(_DIRECTIONS):
+            if best is not None and best[1] == requested and direction >= best[0][2]:
+                break
             angles = [middle] if count == 1 else [
                 middle + order * (sweep * i / (count - 1) - sweep / 2)
                 for i in range(count)

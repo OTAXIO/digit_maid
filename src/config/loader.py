@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from src.config.base import clean_scalar, load_yaml_mapping
+from src.config.base import clean_scalar, load_yaml_mapping, read_bundled_text
 from src.core.paths import config_path, resource_path, runtime_root
+from src.domain.companion_tools import DEFAULT_TOOL_PERMISSIONS
 
 
 ALLOWED_FALL_MODES = {"smooth", "direct", "none"}
@@ -239,6 +240,14 @@ def load_notion_sync_config(path: Optional[Path] = None) -> dict[str, Any]:
     return config
 
 
+ALLOWED_SEARCH_PROVIDERS = {"auto", "bing", "duckduckgo"}
+
+DEFAULT_WEB_SEARCH_CONFIG = {
+    "provider": "auto",
+    "max_results": 5,
+    "timeout_seconds": 12,
+}
+
 DEFAULT_AI_CONFIG = {
     # 在菜单里保存密钥即视为开启；写 enabled: false 可彻底关闭。
     "enabled": True,
@@ -251,12 +260,17 @@ DEFAULT_AI_CONFIG = {
     "persona": "",
     # 是否把今天的待办标题发给模型，用于提醒和闲聊。
     "share_todos": True,
+    "stickers": True,
     # 自主行动的平均间隔（分钟）：到点时由模型决定做个动作或说句话；0 表示关闭自主行动。
     "proactive_minutes": 12,
     # 自主开口的最短间隔（分钟）：冷却期内自主行动只做动作不说话；回答主人不受限制。0 表示不限制。
     "speak_cooldown_minutes": 45,
     # 安静时段内不主动搭话，格式 HH:MM-HH:MM，可跨零点。
     "quiet_hours": "23:30-08:00",
+    # AI 工具权限：仅在主人主动对话时生效，后台自主行动不会调用工具。
+    "tools": dict(DEFAULT_TOOL_PERMISSIONS),
+    # 免 Key 联网搜索参数。
+    "web_search": dict(DEFAULT_WEB_SEARCH_CONFIG),
 }
 
 
@@ -294,6 +308,7 @@ def load_ai_config(path: Optional[Path] = None) -> dict[str, Any]:
         return config
     config["enabled"] = payload.get("enabled") is not False
     config["share_todos"] = payload.get("share_todos") is not False
+    config["stickers"] = payload.get("stickers") is not False
     base_url = clean_scalar(payload.get("base_url"), max_chars=300)
     if base_url is not None:
         if _is_allowed_base_url(base_url):
@@ -321,6 +336,24 @@ def load_ai_config(path: Optional[Path] = None) -> dict[str, Any]:
     if "quiet_hours" in payload:
         # 写成空字符串表示全天都可以主动搭话。
         config["quiet_hours"] = _parse_quiet_hours(payload.get("quiet_hours")) or ""
+    raw_tools = payload.get("tools")
+    if isinstance(raw_tools, dict):
+        for key in DEFAULT_TOOL_PERMISSIONS:
+            if key in raw_tools and isinstance(raw_tools[key], bool):
+                config["tools"][key] = raw_tools[key]
+    raw_search = payload.get("web_search")
+    if isinstance(raw_search, dict):
+        provider = clean_scalar(raw_search.get("provider"), max_chars=32)
+        if provider and provider.lower() in ALLOWED_SEARCH_PROVIDERS:
+            config["web_search"]["provider"] = provider.lower()
+        config["web_search"]["max_results"] = int(
+            _bounded_number(raw_search.get("max_results"), float(config["web_search"]["max_results"]), 1.0, 8.0)
+        )
+        config["web_search"]["timeout_seconds"] = int(
+            _bounded_number(
+                raw_search.get("timeout_seconds"), float(config["web_search"]["timeout_seconds"]), 3.0, 30.0
+            )
+        )
     return config
 
 
@@ -340,15 +373,7 @@ def agent_prompt_paths() -> list[Path]:
 def load_agent_prompt(path: Optional[Path] = None) -> str:
     """读取 AI 角色设定（Markdown 原文）；文件缺失、过大或无法解码时返回空串，由调用方兜底。"""
     for candidate in [Path(path)] if path is not None else agent_prompt_paths():
-        try:
-            raw = candidate.read_bytes()
-        except OSError:
-            continue
-        if len(raw) > MAX_AGENT_PROMPT_BYTES:
-            print(f"{candidate} 超过 {MAX_AGENT_PROMPT_BYTES // 1024} KB，已忽略")
-            continue
-        try:
-            return raw.decode("utf-8-sig").strip()
-        except UnicodeDecodeError:
-            print(f"{candidate} 不是 UTF-8 编码，已忽略")
+        text = read_bundled_text(candidate, max_bytes=MAX_AGENT_PROMPT_BYTES)
+        if text is not None:
+            return text
     return ""

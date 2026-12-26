@@ -16,6 +16,10 @@ from typing import Iterable, Optional
 ACTION_CHOICES: dict[str, str] = {
     "idle": "站着，平常状态",
     "talk": "开心地比划，适合打招呼、夸奖、鼓励",
+    "cheer": "举手欢呼，庆祝成功",
+    "smile": "微笑",
+    "angry": "装生气、闹别扭",
+    "shout": "大声加油",
     "special": "华丽的大动作，适合非常兴奋或炫耀",
     "think": "坐下托腮思考，适合认真回答问题",
     "sit": "坐下休息，适合闲聊、陪伴、发呆",
@@ -29,7 +33,22 @@ ACTION_CHOICES: dict[str, str] = {
     "interact": "回应主人的触碰",
 }
 
+WALK_TARGET_ACTIONS = {"go_left", "go_right", "go_center", "come"}
+
+# 编号沿用 PRTS「表情套组 / 维维美」的顺序，情绪名仅供本项目选图。
+STICKERS = {
+    "laugh": (1, "捧脸大笑"),
+    "smug": (2, "暗自得意"),
+    "angry": (3, "炸毛抗议"),
+    "shock": (4, "目瞪口呆"),
+    "proud": (5, "闭眼轻哼"),
+    "sweat": (6, "心虚冒汗"),
+}
+ACTION_STICKERS = {"cheer": "laugh", "smile": "smug", "angry": "angry", "shout": "shock", "sweat": "sweat"}
+
 MAX_SAY_CHARS = 120
+USER_MAX_SAY_CHARS = 800
+BUBBLE_MAX_SAY_CHARS = 160
 MAX_USER_CHARS = 500
 PROACTIVE_PROMPT = (
     "（主人没有说话，现在轮到你自主行动。结合情境决定做什么：多数时候只做一个动作、say 留空；"
@@ -37,14 +56,14 @@ PROACTIVE_PROMPT = (
 )
 
 # 角色设定见 config/agent.md；文件缺失时用这段兜底，保证功能可用。
-FALLBACK_AGENT = """你是住在主人电脑桌面上的桌宠「维维美」（维什戴尔的 Q 版形象）。
-性格自信、有点傲娇，嘴上不饶人但很关心主人；自称「本小姐」，说话简短俏皮。"""
+FALLBACK_AGENT = """你是桌面上的维什戴尔，愚人节的「绝对主角」维维美。
+称对方为博士。爱看热闹、说话短促，常用反问拆台，偶尔自称维什戴尔大人。紧要关头先帮忙。"""
 
 # 输出协议放在代码里而不是 agent.md：用户改人设时不会破坏程序解析。
 OUTPUT_PROTOCOL = """## 输出格式（必须遵守）
 
-1. 只输出一个 JSON 对象，不要输出任何其他文字：{"say": "要说的话", "action": "动作名"}
-2. say 是你要说出口的话，中文口语，不超过 50 个字；不想说话时 say 为空字符串。主人和你说话时必须回答，不能留空。
+1. 最终回复只输出一个 JSON 对象，不要输出任何其他文字：{"say": "要说的话", "action": "动作名"}
+2. say 是你要说出口的话，中文口语，严禁包含「（动作：xxx）」「(action: xxx)」等动作括号标注。日常闲聊尽量简短（不超过 50 字）；若刚完成联网搜索、网页总结或日程查询，可以把关键结论说清楚（不超过 400 字，可用简短换行）。不想说话时 say 为空字符串。主人和你说话时必须回答，不能留空。
 3. action 必须从下列动作里选一个最贴合当下的：
 %s"""
 
@@ -53,6 +72,7 @@ OUTPUT_PROTOCOL = """## 输出格式（必须遵守）
 class CompanionReply:
     say: str
     action: Optional[str]
+    sticker: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -74,13 +94,25 @@ class CompanionContext:
 
 
 def build_system_prompt(
-    agent_text: str = "", extra_persona: str = "", choices: Optional[dict[str, str]] = None
+    agent_text: str = "",
+    extra_persona: str = "",
+    choices: Optional[dict[str, str]] = None,
+    tools_section: str = "",
+    stickers: bool = True,
 ) -> str:
     options = "\n".join(f"   - {name}：{desc}" for name, desc in (choices or ACTION_CHOICES).items())
     parts = [agent_text.strip() or FALLBACK_AGENT]
     if extra_persona.strip():
         parts.append("## 主人的个人补充（优先于上面的设定）\n\n" + extra_persona.strip())
+    if tools_section.strip():
+        parts.append(tools_section.strip())
     parts.append(OUTPUT_PROTOCOL % options)
+    if stickers:
+        options = "、".join(f"{key}={label}" for key, (_, label) in STICKERS.items())
+        parts.append(
+            '4. JSON 可加一个 "sticker" 字段。仅在有笑点、游戏胜负、强烈反应或博士点名要表情时选一张。'
+            '普通聊天、认真解答、提醒、安慰时用 "none"。别把表情名写进台词。可选值为 ' + options + '、none。'
+        )
     return "\n\n".join(parts)
 
 
@@ -133,19 +165,41 @@ def wrap_user_message(context: CompanionContext, user_text: Optional[str]) -> st
 
 _JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
 _CODE_FENCE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
+_ACTION_ANNOTATION = re.compile(
+    r"[（(\[【]\s*(?:(?:不说话[，,、]?\s*)?(?:只[^）)\]】]*?[。.]?\s*)?)?(?:动作|action)\s*[:：]\s*([a-zA-Z_]+)\s*[）)\]】]",
+    re.IGNORECASE,
+)
 
 
-def _clean_say(text: str) -> str:
-    text = re.sub(r"\s+", " ", text).strip().strip('"').strip()
-    if len(text) > MAX_SAY_CHARS:
-        text = text[: MAX_SAY_CHARS - 1] + "…"
-    return text
+def _strip_action_annotations(text: str, allowed: set[str]) -> tuple[str, Optional[str]]:
+    recovered: Optional[str] = None
+    for found in _ACTION_ANNOTATION.finditer(text):
+        candidate = found.group(1).strip()
+        if candidate in allowed:
+            recovered = candidate
+    cleaned = _ACTION_ANNOTATION.sub("", text)
+    return cleaned, recovered
 
 
-def parse_reply(raw: str, allowed_actions: Iterable[str] = ACTION_CHOICES) -> CompanionReply:
+def _clean_say(text: str, *, max_chars: int = MAX_SAY_CHARS) -> str:
+    # 保留单个换行以便展示日程列表或搜索摘要，只折叠多余空白并去掉可能泄露的动作括号。
+    text = _ACTION_ANNOTATION.sub("", text)
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    cleaned = "\n".join(line for line in lines if line).strip().strip('"').strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 1] + "…"
+    return cleaned
+
+
+def parse_reply(
+    raw: str,
+    allowed_actions: Iterable[str] = ACTION_CHOICES,
+    *,
+    max_say_chars: int = MAX_SAY_CHARS,
+) -> CompanionReply:
     """解析 {"say", "action"}；say 可以为空（只做动作）。
 
-    模型没按格式输出时，把整段文字当作台词、不触发动作。
+    模型没按格式输出时，把整段文字当作台词，并兜底剥离/提取「（动作：xxx）」标注。
     """
     allowed = set(allowed_actions)
     text = _CODE_FENCE.sub("", raw.strip())
@@ -157,12 +211,25 @@ def parse_reply(raw: str, allowed_actions: Iterable[str] = ACTION_CHOICES) -> Co
             payload = None
         if isinstance(payload, dict):
             action = payload.get("action")
-            action = action if action in allowed else None
-            say = payload.get("say")
-            say = _clean_say(say) if isinstance(say, str) else ""
+            action = action if isinstance(action, str) and action in allowed else None
+            raw_say = payload.get("say")
+            if isinstance(raw_say, str):
+                stripped_say, recovered = _strip_action_annotations(raw_say, allowed)
+                if action is None and recovered is not None:
+                    action = recovered
+                say = _clean_say(stripped_say, max_chars=max_say_chars)
+            else:
+                say = ""
             if say or action:
-                return CompanionReply(say, action)
-    return CompanionReply(_clean_say(_JSON_OBJECT.sub("", text) or text), None)
+                # 兼容只返回动作的模型，短台词才根据强表情动作补图。
+                fallback = ACTION_STICKERS.get(action) if len(say) <= 40 else None
+                sticker = payload.get("sticker", fallback)
+                if not say or not isinstance(sticker, str) or sticker not in STICKERS:
+                    sticker = None
+                return CompanionReply(say, action, sticker)
+    fallback_raw = _JSON_OBJECT.sub("", text) or text
+    stripped_fallback, recovered_action = _strip_action_annotations(fallback_raw, allowed)
+    return CompanionReply(_clean_say(stripped_fallback, max_chars=max_say_chars), recovered_action)
 
 
 class ConversationMemory:

@@ -157,15 +157,28 @@ class SpriteLibrary:
         )
 
 
+_ALPHA_MASK = bytes(alpha > 24 for alpha in range(256))
+
+
 def _opaque_rect(image: QImage) -> QRect:
     """粗略估算不透明区域：按 4 像素步长扫描 alpha，足够用来定位脚底。"""
+    if image.isNull():
+        return QRect()
     width, height = image.width(), image.height()
+    # 按行批量判断，省去每个采样点跨 Qt 边界创建 QColor 的开销。
+    alpha = image.convertToFormat(QImage.Format.Format_Alpha8)
+    data = alpha.constBits().asstring(alpha.sizeInBytes())
+    stride = alpha.bytesPerLine()
     left, top, right, bottom = width, height, -1, -1
     for y in range(0, height, 4):
-        for x in range(0, width, 4):
-            if image.pixelColor(x, y).alpha() > 24:
-                left, right = min(left, x), max(right, x)
-                top, bottom = min(top, y), max(bottom, y)
+        start = y * stride
+        row = data[start:start + width:4].translate(_ALPHA_MASK)
+        first = row.find(b"\x01")
+        if first >= 0:
+            left = min(left, first * 4)
+            right = max(right, row.rfind(b"\x01") * 4)
+            top = min(top, y)
+            bottom = y
     if right < 0:
         return QRect()
     return QRect(left, top, right - left + 1, bottom - top + 1)

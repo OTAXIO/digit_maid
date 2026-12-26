@@ -5,10 +5,12 @@ import sys
 
 from PyQt6 import sip
 from PyQt6.QtCore import Qt, QTimer, QRectF
-from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QWidget, QLabel, QVBoxLayout, QScrollArea, QApplication
+from PyQt6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWidgets import QWidget, QLabel, QHBoxLayout, QVBoxLayout, QScrollArea, QApplication
 
 from src.core.numeric import bounded_float, bounded_int
+from src.domain.companion import STICKERS
+from src.ui.stickers import sticker_path
 from src.ui.theme import P, chat_theme, default_ui_font_family, load_dialog_theme
 from src.ui.theme.styles import BASE
 from src.ui.theme.widgets import keep_on_screen
@@ -29,7 +31,7 @@ def _plain_to_html(text):
 
 class SpeechBubble(QWidget):
     def __init__(self, text, target_widget, duration_ms=DEFAULT_MESSAGE_DURATION_MS, on_closed=None,
-                 reveal_text=None, speaker=SPEAKER, muted=False):
+                 reveal_text=None, speaker=SPEAKER, muted=False, sticker=None):
         super().__init__(None)
         self.target = target_widget
         self._on_closed = on_closed
@@ -46,10 +48,22 @@ class SpeechBubble(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setStyleSheet(BASE)
 
-        layout = QVBoxLayout(self)
+        row = QHBoxLayout(self)
         # 四周留出投影空间，底部再留出指向桌宠的尖角。
-        layout.setContentsMargins(SHADOW + 16, SHADOW + 12, SHADOW + 16, SHADOW + TAIL_HEIGHT + 12)
+        row.setContentsMargins(SHADOW + 16, SHADOW + 12, SHADOW + 16, SHADOW + TAIL_HEIGHT + 12)
+        row.setSpacing(10)
+        layout = QVBoxLayout()
+        row.addLayout(layout, 1)
         layout.setSpacing(8)
+        self.sticker = None
+        path = sticker_path(sticker)
+        if path:
+            self.sticker = QLabel(self)
+            self.sticker.setAccessibleName(STICKERS[sticker][1])
+            self.sticker.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self.sticker.setPixmap(QPixmap(str(path)))
+            self.sticker.setScaledContents(True)
+            row.addWidget(self.sticker, 0, Qt.AlignmentFlag.AlignVCenter)
         # 名牌：深红小标签，写说话人或提示类别（如「待办提醒」）。
         self.name_plate = QLabel(str(speaker)[:40], self)
         self.name_plate.setTextFormat(Qt.TextFormat.PlainText)
@@ -127,7 +141,8 @@ class SpeechBubble(QWidget):
             return
         area = screen.availableGeometry()
         scale = self._menu_scale_from_maid_scale(getattr(self.target, "user_scale", 1.0))
-        width = min(int(300 * scale), max(160, area.width() - 24))
+        # 贴图时略微加宽，保留原本一行短台词的空间。
+        width = min(int((364 if self.sticker else 300) * scale), max(160, area.width() - 24))
         if force or scale != self.ui_scale or width != self.width():
             self.ui_scale = scale
             font = QFont(default_ui_font_family())
@@ -135,10 +150,16 @@ class SpeechBubble(QWidget):
             self.label.setFont(font)
             self.setFixedWidth(width)
             text_width = width - 2 * (SHADOW + 16) - 4
+            side = 0
+            if self.sticker is not None:
+                side = min(round(58 * scale), width // 4)
+                pixmap = self.sticker.pixmap()
+                self.sticker.setFixedSize(round(side * pixmap.width() / pixmap.height()), side)
+                text_width -= self.sticker.width() + self.layout().spacing()
             self.label.setFixedWidth(text_width)
             content_height = self.label.heightForWidth(text_width)
             chrome = 2 * SHADOW + TAIL_HEIGHT + 24 + self.name_plate.sizeHint().height() + 8
-            minimum = chrome + 24
+            minimum = max(chrome + 24, side + 2 * SHADOW + TAIL_HEIGHT + 24)
             height = min(max(minimum, content_height + chrome + 2), max(minimum, int(area.height() * 0.48)))
             self.setFixedHeight(height)
             self.label.setMinimumHeight(content_height)
@@ -227,12 +248,12 @@ class DialogueSystem:
         self._show(SpeechBubble(text, self.parent, duration_ms=duration_ms, on_closed=self._clear_bubble,
                                 speaker=str(title)[:40], muted=True))
 
-    def say(self, content, duration_ms=DEFAULT_MESSAGE_DURATION_MS):
+    def say(self, content, duration_ms=DEFAULT_MESSAGE_DURATION_MS, *, sticker=None):
         """角色台词：名牌写维维美，正文用主色，逐字显示。"""
         self.hide_dialogue()
         content = str(content)[:4096]
         self._show(SpeechBubble(_plain_to_html(content), self.parent, duration_ms=duration_ms,
-                                on_closed=self._clear_bubble, reveal_text=content))
+                                on_closed=self._clear_bubble, reveal_text=content, sticker=sticker))
 
     def _show(self, bubble):
         self.current_bubble = bubble

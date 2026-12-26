@@ -36,7 +36,8 @@ class BubbleButton(QPushButton):
         "Codex进程": "Codex\n进程",
     }
 
-    def __init__(self, text, is_back=False, icon_path=None, ui_scale=1.0, text_color="white", parent=None):
+    def __init__(self, text, is_back=False, icon_path=None, ui_scale=1.0, text_color="white", parent=None,
+                 *, enable_outline=True):
         super().__init__(self._display_text(text), parent)
         self.image_mode = False
         self.text_color = text_color or "white"
@@ -50,9 +51,7 @@ class BubbleButton(QPushButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         
-        # 加载描边配置
-        theme = load_dialog_theme()
-        self.enable_outline = str(theme.get("outline_button_text", "true")).lower() == "true"
+        self.enable_outline = enable_outline
 
         if icon_path and os.path.exists(icon_path):
             self.image_mode = True
@@ -254,7 +253,7 @@ class CircularMenuWidget(QWidget):
     # 一页最多的常规按钮数（含翻页按钮）；顶层「对话 APP TOOL 待办 设置 关闭」正好一页。
     MAX_BUTTONS_PER_PAGE = 6
 
-    def __init__(self, items, center_pos, on_close_callback=None, menu_scale=1.0, parent=None):
+    def __init__(self, items, center_pos, on_close_callback=None, menu_scale=1.0, parent=None, *, theme=None):
         """
         items: list of dicts. [{'label': 'name', 'action': callable or sub_items_list}]
         """
@@ -281,7 +280,8 @@ class CircularMenuWidget(QWidget):
         self.maid_widget = parent
 
         self.root_dir = str(runtime_root())
-        self.theme = load_dialog_theme()
+        self.theme = load_dialog_theme() if theme is None else theme
+        self.enable_outline = str(self.theme.get("outline_button_text", "true")).lower() == "true"
         self.use_image_buttons = self.theme.get("circular_button_mode", "default").lower() == "image"
         self.select_btn_path = self._resolve_theme_path(self.theme.get("circular_btn_select", ""))
         self.quit_btn_path = self._resolve_theme_path(self.theme.get("circular_btn_quit", ""))
@@ -377,6 +377,7 @@ class CircularMenuWidget(QWidget):
 
         # 清除旧按钮
         for btn in self.buttons:
+            btn.hide()
             btn.deleteLater()
         self.buttons.clear()
 
@@ -448,6 +449,7 @@ class CircularMenuWidget(QWidget):
                 icon_path=icon_path,
                 ui_scale=effective_scale,
                 text_color=text_color,
+                enable_outline=self.enable_outline,
                 parent=self
             )
 
@@ -547,12 +549,16 @@ class CircularMenuWidget(QWidget):
             event.ignore()
             return
         super().closeEvent(event)
+        if event.isAccepted():
+            self.inactivity_timer.stop()
+            callback, self.on_close_callback = self.on_close_callback, None
+            if callback:
+                callback()
+            self.deleteLater()
 
     def close_menu(self, force=False):
         if self._is_preview_adjusting() and not force:
             return
-        if self.on_close_callback:
-            self.on_close_callback()
-        self._force_close = True
+        self._force_close = force
         self.close()
         self._force_close = False

@@ -9,6 +9,7 @@ from __future__ import annotations
 import random
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
@@ -18,40 +19,49 @@ from src.config.base import ConfigError
 from src.config.loader import DEFAULT_AI_CONFIG, load_agent_prompt, load_ai_config
 from src.domain.companion import (
     ACTION_CHOICES,
+    BUBBLE_MAX_SAY_CHARS,
     CompanionContext,
     CompanionReply,
     ConversationMemory,
+    MAX_SAY_CHARS,
+    USER_MAX_SAY_CHARS,
+    WALK_TARGET_ACTIONS,
     build_system_prompt,
     in_quiet_hours,
     parse_reply,
     wrap_user_message,
 )
+from src.domain.companion_tools import build_tools_prompt_section
 from src.function.todo_store import _get_app_data_dir, load_todo_items_by_date
 from src.services.llm_client import LLMClient, LLMError
 from src.services.secret_store import LLM_API_KEY, CredentialError, delete_secret, load_secret, save_secret
+from src.ui.companion_tools import CompanionToolRuntime
+from src.ui.pet_activities import FocusTimer, PetShow
 
 SPEAKER = "维维美"
 # 这些动作本身就是持续状态，播完不必回到 idle；其余动作按单次播放。
 LOOPING_REPLY_ACTIONS = {"sit", "sleep"}
 # 不是动画名的选择项都用 move 动画：walk 是桌宠自带的散步（起点附近来回走），
 # go_* 和 come 走到具体位置后站定。
-ACTION_ASSETS = {"walk": "move", "go_left": "move", "go_right": "move", "go_center": "move", "come": "move"}
-WALK_TARGET_ACTIONS = {"go_left", "go_right", "go_center", "come"}
+ACTION_ASSETS = dict.fromkeys(WALK_TARGET_ACTIONS | {"walk"}, "move")
 # 桌宠处于这些动作时才允许被 AI 改动作，避免打断走动、下落、隐藏等流程。
 # move 是闲置散步，可以打断；下落、拖动、贴边隐藏另有标志位判断。
-INTERRUPTIBLE_ACTIONS = {"idle", "sit", "sleep", "think", "talk", "interact", "special", "sweat", "move"}
+INTERRUPTIBLE_ACTIONS = (set(ACTION_CHOICES) - WALK_TARGET_ACTIONS - {"walk"}) | {"move"}
 
 
 class CompanionManager(QObject):
-    _finished = pyqtSignal(int, str, object, str, bool)  # 请求编号、用户消息、模型原文、错误、是否用户发起
+    _finished = pyqtSignal(int, str, object, str, bool, object)  # 请求编号、用户消息、模型原文、错误、是否用户发起、工具回执
+    _ui_call_requested = pyqtSignal(object)  # 后台线程向 UI 线程调度同步调用
     reply_presented = pyqtSignal(object, bool)  # 回复、是否回应用户
     request_failed = pyqtSignal(str)
     busy_changed = pyqtSignal(bool)
+    tool_status_changed = pyqtSignal(str)  # 当前工具执行进度文案；空串表示已结束
+    tool_events_recorded = pyqtSignal(object)  # 本轮工具执行回执列表
 
     CHECK_INTERVAL_MS = 60_000
 
     def __init__(self, maid_window, *, config=None, client_factory=LLMClient, data_dir=None, clock=datetime.now,
-                 autonomy=True):
+                 autonomy=True, tool_runtime=None):
         super().__init__(maid_window)
         self.maid = maid_window
         self._client_factory = client_factory
@@ -71,8 +81,30 @@ class CompanionManager(QObject):
                 config = dict(DEFAULT_AI_CONFIG, enabled=False)
         self.config = config
         self.choices = self._available_choices()
+        self.pet_show = PetShow(self)
+        self.focus = FocusTimer(self)
+        self.focus.elapsed.connect(self._on_timer_elapsed)
+        self.tool_runtime = tool_runtime or CompanionToolRuntime(
+            self.maid,
+            config=self.config,
+            run_on_ui_thread=self._invoke_on_ui_thread,
+            pet_show=self.pet_show,
+            focus_timer=self.focus,
+        )
         # 角色设定来自 config/agent.md（可编辑），个人补充来自 private.yaml 的 ai.persona。
-        self.system_prompt = build_system_prompt(load_agent_prompt(), config.get("persona", ""), self.choices)
+        agent_text = load_agent_prompt()
+        extra_persona = config.get("persona", "")
+        self.stickers = config.get("stickers", True)
+        self.proactive_system_prompt = build_system_prompt(agent_text, extra_persona, self.choices, stickers=False)
+        self.chat_only_prompt = build_system_prompt(
+            agent_text, extra_persona, self.choices, stickers=self.stickers,
+            tools_section="本轮无法调用工具。只能聊天和做单个动作，不要声称已执行其他操作。")
+        tools_section = build_tools_prompt_section(
+            self.tool_runtime.enabled_specs,
+            confirm_todo_delete=self.tool_runtime.confirm_todo_delete,
+        )
+        self.system_prompt = build_system_prompt(
+            agent_text, extra_persona, self.choices, tools_section=tools_section, stickers=self.stickers)
         # 对话模式（屏幕中央输入条打开）期间暂停自主行动，避免抢话。
         self.chat_mode = False
         # 菜单「设置 → AI 设置」里的自主行动开关；关闭后只在主人说话时回应。
@@ -81,6 +113,7 @@ class CompanionManager(QObject):
         self._last_spoke_at = None  # 上次自主开口的时间（monotonic）
         self._next_proactive_at = None
         self._finished.connect(self._on_finished)
+        self._ui_call_requested.connect(self._run_ui_call)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._on_tick)
         if config.get("enabled"):
@@ -90,6 +123,11 @@ class CompanionManager(QObject):
     @property
     def available(self):
         return self._client is not None and not self._stopped
+
+    @property
+    def supports_tools(self):
+        return (hasattr(self._client, "complete_with_tools")
+                and getattr(self._client, "supports_tools", True))
 
     @property
     def is_busy(self):
@@ -161,6 +199,16 @@ class CompanionManager(QObject):
     def stop(self):
         self._stopped = True
         self.timer.stop()
+        self.pet_show.stop(restore=False)
+        self.focus.stop()
+
+    def _on_timer_elapsed(self, message):
+        if self._stopped:
+            return
+        self.maid.dialogue_system.show_message("倒计时", message, duration_ms=12000)
+        self.tool_events_recorded.emit([{"ok": True, "summary": message, "tool": "focus_timer"}])
+        if not self.is_busy and not self.pet_show.active and "cheer" in self.choices and self._pet_can_act():
+            self.maid.play_action("cheer", force_loop=False)
 
     def note_interaction(self):
         self._last_interaction = time.monotonic()
@@ -187,7 +235,7 @@ class CompanionManager(QObject):
             return False
         self.note_interaction()
         self._schedule_proactive()
-        if self._pet_can_act():
+        if not self.pet_show.active and self._pet_can_act():
             self.maid.play_action("think", force_loop=True)
         return self._send(text)
 
@@ -198,6 +246,10 @@ class CompanionManager(QObject):
 
     def _send(self, user_text):
         content = wrap_user_message(self._collect_context(), user_text)
+        if user_text is not None and self.supports_tools:
+            if self.pet_show.active or self.focus.active:
+                activities = [self.pet_show.status(), self.focus.status() if self.focus.active else ""]
+                content = "[当前活动] " + "，".join(filter(bool, activities)) + "\n" + content
         messages = self.memory.messages_with(content)
         self._set_busy(True)
         self._request_id += 1
@@ -210,21 +262,75 @@ class CompanionManager(QObject):
         worker.start()
         return True
 
-    def _run_request(self, request_id, client, content, messages, from_user):
+    def _invoke_on_ui_thread(self, fn):
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        if self._stopped:
+            raise RuntimeError("桌宠已关闭")
+        done = threading.Event()
+        box = {}
+        self._ui_call_requested.emit((fn, done, box))
+        while not done.wait(0.05):
+            if self._stopped:
+                raise RuntimeError("桌宠已关闭")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+    def _run_ui_call(self, payload):
+        fn, done, box = payload
         try:
-            raw, error = client.complete(self.system_prompt, messages), ""
+            if self._stopped:
+                raise RuntimeError("桌宠已关闭")
+            # 保持工具运行时指向最新的 maid 实例（方便测试替换 self.maid）。
+            self.tool_runtime.maid = self.maid
+            box["result"] = fn()
+        except Exception as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+
+    def _run_request(self, request_id, client, content, messages, from_user):
+        tool_events = []
+
+        def record_tool(name, ok, summary):
+            # 即使后续请求超时，也要让用户看到已经执行的操作。
+            tool_events.append({"tool": name, "ok": ok, "summary": summary})
+            self.tool_status_changed.emit("正在整理回答……")
+
+        try:
+            use_tools = from_user and self.supports_tools and bool(self.tool_runtime.anthropic_tools)
+            if use_tools:
+                raw, tool_events = client.complete_with_tools(
+                    self.system_prompt,
+                    messages,
+                    tools=self.tool_runtime.anthropic_tools,
+                    execute_tool=self.tool_runtime.execute,
+                    max_rounds=5,
+                    on_tool_start=lambda name, _args: self.tool_status_changed.emit(
+                        self.tool_runtime.status_label_for(name)
+                    ),
+                    on_tool_done=record_tool,
+                )
+            else:
+                prompt = self.chat_only_prompt if from_user else self.proactive_system_prompt
+                raw = client.complete(prompt, messages)
+            error = ""
         except LLMError as exc:
             raw, error = None, str(exc)
         except Exception as exc:  # 线程里的未知异常也必须回到 UI 线程解除 busy
             raw, error = None, f"请求失败：{type(exc).__name__}"
-        self._finished.emit(request_id, content, raw, error, from_user)
+        self._finished.emit(request_id, content, raw, error, from_user, tool_events)
 
-    def _on_finished(self, request_id, content, raw, error, from_user):
+    def _on_finished(self, request_id, content, raw, error, from_user, tool_events):
         if request_id != self._request_id:
             return
+        self.tool_status_changed.emit("")
         self._set_busy(False)
         if self._stopped:
             return
+        if tool_events:
+            self.tool_events_recorded.emit(list(tool_events))
         if raw is None:
             # 自主行动失败只记录，不打扰用户；用户提问失败要给出原因。
             self.last_error = error
@@ -235,8 +341,17 @@ class CompanionManager(QObject):
                 self._settle_after_thinking()
             return
         self.last_error = None
-        self.memory.record(content, raw)
-        reply = parse_reply(raw, self.choices)
+        memory_reply = raw
+        if tool_events:
+            receipt_text = "；".join(event.get("summary", "") for event in tool_events if event.get("summary"))
+            if receipt_text:
+                memory_reply = f"[本轮已执行工具：{receipt_text}]\n{raw}"
+        self.memory.record(content, memory_reply)
+        max_chars = USER_MAX_SAY_CHARS if from_user else MAX_SAY_CHARS
+        reply = parse_reply(raw, self.choices, max_say_chars=max_chars)
+        if any(e.get("tool") == "pet_show" and e.get("ok") for e in tool_events):
+            # 表演可能已播完或被手动停止。迟到的回复不能再次启动动作。
+            reply = replace(reply, action=None)
         self._present(reply, from_user)
 
     def _speech_on_cooldown(self):
@@ -245,6 +360,8 @@ class CompanionManager(QObject):
             time.monotonic() - self._last_spoke_at < cooldown * 60)
 
     def _present(self, reply, from_user=True):
+        if reply.sticker and (not from_user or not self.stickers):
+            reply = replace(reply, sticker=None)
         if not from_user and reply.say:
             # 自主开口有冷却：模型没遵守提示时在这里兜底，只保留动作。
             if self._speech_on_cooldown():
@@ -252,9 +369,16 @@ class CompanionManager(QObject):
             else:
                 self._last_spoke_at = time.monotonic()
         if reply.say:
-            duration = min(15000, max(4000, 2500 + 160 * len(reply.say)))
-            self.maid.dialogue_system.say(reply.say, duration_ms=duration)
+            bubble_text = reply.say
+            if from_user and self.chat_mode and len(bubble_text) > BUBBLE_MAX_SAY_CHARS:
+                bubble_text = bubble_text[: BUBBLE_MAX_SAY_CHARS - 9].rstrip() + "…（详见对话条）"
+            duration = min(15000, max(4000, 2500 + 160 * len(bubble_text)))
+            self.maid.dialogue_system.say(bubble_text, duration_ms=duration, sticker=reply.sticker)
         action = reply.action
+        if self.pet_show.active:
+            # 工具已接管动画；最终回复只展示台词。
+            self.reply_presented.emit(reply, from_user)
+            return
         if action and action != "idle" and self._pet_can_act():
             if action == "walk":
                 self._start_walk()
@@ -317,7 +441,7 @@ class CompanionManager(QObject):
             self.maid.play_action("move")
 
     def _settle_after_thinking(self):
-        if getattr(self.maid, "current_action", None) == "think" and self._pet_can_act():
+        if not self.pet_show.active and getattr(self.maid, "current_action", None) == "think" and self._pet_can_act():
             self.maid.play_action("idle")
 
     # ---------- 情境 ----------
@@ -384,7 +508,7 @@ class CompanionManager(QObject):
 
     def _on_tick(self):
         if (self._next_proactive_at is None or not self.available or self._busy or self.chat_mode
-                or not self.autonomy):
+                or not self.autonomy or self.pet_show.active or self.focus.timer.isActive()):
             return
         if time.monotonic() < self._next_proactive_at:
             return
